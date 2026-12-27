@@ -63,7 +63,7 @@ SCENES = {
     'picture-menu': dict(watch=['blue'], before=CONTENT, do='rclick 600 330\nwait 900\n'),
     'words-menu': dict(watch=['blue'], before=CONTENT, do='rclick 700 220\nwait 900\n'),
     'mark-menu': dict(watch=['red'], before=RECT + pull(700, 560, (900, 680)) + 'wait 900\nkey escape\nwait 300\n', do='rclick 701 600\nwait 900\n', stray=False),
-    'mark-copy-paste': dict(watch=['red'], before=RECT + pull(700, 560, (900, 680)) + 'wait 900\n', do='key cmd-c\nwait 400\nkey cmd-v\nwait 900\n'),
+    'mark-copy-paste': dict(watch=['blue'], before=RECT + pull(700, 560, (900, 680)) + 'wait 900\n', do='key cmd-c\nwait 400\nkey cmd-v\nwait 900\n'),
     'mark-several-drag': dict(watch=['red'], before=RECT + pull(700, 560, (900, 680)) + 'wait 900\nkey cmd-d\nwait 900\nkey cmd-a\nwait 500\n', do=pull(701, 600, (600, 560)) + 'wait 900\n'),
     # annotations
     'mark-shape': dict(watch=['red'], before=RECT, do=pull(700, 560, (900, 680)) + 'wait 900\n'),
