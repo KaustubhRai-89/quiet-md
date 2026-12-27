@@ -198,6 +198,13 @@ pub(crate) fn first_page(path: &Path, size: (f32, f32)) -> Result<quiet_pdf::Bit
 }
 
 impl Editor {
+    /// For the release self-test: the open PDF's first page is drawn sharp, by a worker process (not in this one); why not, if it can't be read.
+    pub(crate) fn pdf_drawn(&self, cx: &App) -> Result<Option<bool>, String> {
+        let Some(v) = self.pdf.as_ref().map(|v| v.read(cx)) else { return Ok(None) };
+        if let State::Failed(f) = &v.state { return Err(format!("{f:?}")) }
+        Ok(v.doc.as_ref().filter(|_| v.cache.sharp.keys().any(|k| k.page == 0) && v.cache.texts.contains_key(&0)).map(|d| d.isolated()))
+    }
+
     /// A PDF from a folder: its pages over the whole pane, in place of the document that stands for it.
     pub(super) fn pdf_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let path = self.pdf_file.clone().filter(|_| !self.preview)?;
