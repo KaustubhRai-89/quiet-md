@@ -186,15 +186,15 @@ fn read(path: &Path, password: Option<&str>) -> Opened {
     }
 }
 
-/// The first page of the file at `path`, `size.0` pixels across and cut at `size.1` down; none if it has a password or can't be read.
-pub(crate) fn first_page(path: &Path, size: (f32, f32)) -> Option<quiet_pdf::Bitmap> {
-    let (doc, _) = read(path, None).ok()?;
-    let p = *doc.pages().first().filter(|p| p.width > 0. && p.height > 0.)?;
+/// The first page of the file at `path`, `size.0` pixels across and cut at `size.1` down; `Err(true)`: it asks for a password, `Err(false)`: it can't be read.
+pub(crate) fn first_page(path: &Path, size: (f32, f32)) -> Result<quiet_pdf::Bitmap, bool> {
+    let (doc, _) = read(path, None).map_err(|e| matches!(e, Ok(Error::Password)))?;
+    let p = *doc.pages().first().filter(|p| p.width > 0. && p.height > 0.).ok_or(false)?;
     let scale = size.0 / p.width;
     let h = (p.height * scale).round().max(1.);
     let mut req = quiet_pdf::RenderRequest::page(0, scale);
     if h > size.1 { req = req.region(quiet_pdf::Region { x: 0, y: 0, width: size.0 as u32, height: size.1 as u32 }) }
-    doc.render(&req, None).ok()
+    doc.render(&req, None).map_err(|_| false)
 }
 
 impl Editor {

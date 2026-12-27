@@ -1133,7 +1133,7 @@ Upstream distributes the Excalidraw board fonts as WOFF2 subsets by Unicode rang
 
 ## Covers and illustrations
 
-The 26 covers and their thumbnails in `assets/covers/` and the project-drawn illustrations in `assets/illus/` (four empty-state illustrations, and under `kinds/` the seven colored kind icons of the New menu) are distributed under MIT.
+The 26 covers and their thumbnails in `assets/covers/` and the project-drawn illustrations in `assets/illus/` (four empty-state illustrations, a locked and a broken PDF, and under `kinds/` the seven colored kind icons of the New menu) are distributed under MIT.
 
 ## Built-in theme values
 

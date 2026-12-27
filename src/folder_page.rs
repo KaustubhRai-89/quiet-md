@@ -1399,7 +1399,9 @@ mod thumb_color_tests {
 pub(crate) fn thumb_page_with(e: &Entry, thumb: &Thumb, pad: f32, indent: f32, h: f32) -> Div {
     // A PDF: its first page is the card's whole face, no title over it (the maintainer, 2026-12-27).
     if let Some(face) = pdf_cover::face(&thumb.blocks, if pad < 18. { 10. } else { 18. }) { return face }
-    if thumb.blocks.is_empty() && e.title.trim().is_empty() {
+    // saved, a page nothing was written on has an empty line
+    let blank = |b: &crate::model::Block| b.kind == BlockKind::Text && b.text.text.trim().is_empty() && b.children.is_empty();
+    if e.meta.kind.is_doc() && thumb.blocks.iter().all(blank) && e.title.trim().is_empty() {
             div()
                 .size_full()
                 .flex()
@@ -1422,6 +1424,8 @@ pub(crate) fn thumb_page_with(e: &Entry, thumb: &Thumb, pad: f32, indent: f32, h
             if e.meta.kind == crate::doc_kind::DocKind::Table {
                 return p.children(thumb.blocks.first().and_then(|b| thumb.grids.get(&b.id)).map(|g| g.element(bs::scale(), h - pad - 28.)));
             }
+            // a PDF with no cover: its title, and why
+            if let Some(why) = pdf_cover::missing(&thumb.blocks) { return p.child(why) }
             for (i, block) in thumb.blocks.iter().enumerate() {
                 let (mt, _) = bs::gap(&block.kind);
                 let prev = if i == 0 { 0. } else { bs::gap(&thumb.blocks[i - 1].kind).1 };
