@@ -21,9 +21,9 @@ PAGES = 'click 306 70\nwait 900\nclick 434 70\nwait 1200\n'
 
 SCENES = {
     # pictures
-    'picture-insert-drag': dict(watch=['new', 'blue'], drag='new', before=CONTENT + f'pick {here}/v.png\nclick 866 772\nwait 700\n',
+    'picture-insert-drag': dict(watch=['new', 'blue'], drag='new', before=CONTENT + f'pick {here}/v.png\nclick 819 726\nwait 700\n',
         do='click 800 600\nwait 900\n' + pull(800, 600, (900, 560), 500) + 'wait 1200\n'),
-    'picture-insert-drag-at-once': dict(watch=['new', 'blue'], drag='new', before=CONTENT + f'pick {here}/v.png\nclick 866 772\nwait 700\n',
+    'picture-insert-drag-at-once': dict(watch=['new', 'blue'], drag='new', before=CONTENT + f'pick {here}/v.png\nclick 819 726\nwait 700\n',
         do='click 800 600\n' + pull(800, 600, (900, 560), 500) + 'wait 1200\n'),
     'picture-drag': pic(pull(600, 330, (820, 600)) + 'wait 900\n', drag='pic'),
     'picture-drag-unpicked': dict(watch=['pic', 'blue'], drag='pic', before=CONTENT, do='move 600 330\nwait 60\n' + pull(600, 330, (820, 600)) + 'wait 900\n'),
@@ -46,7 +46,7 @@ SCENES = {
     'words-type': dict(watch=['green', 'blue'], before=CONTENT, do='click 700 220\nwait 500\ntype Quite \nwait 400\nclick 950 600\nwait 900\n', late=False),
     'words-open-close': dict(watch=['green', 'blue'], before=CONTENT, do='click 700 220\nwait 600\nkey escape\nwait 900\n', late=False),
     'words-delete-undo': dict(watch=[], before=CONTENT + GREEN, do='key backspace\nwait 700\nkey cmd-z\nwait 900\n'),
-    'words-add': dict(watch=['blue'], before=CONTENT + 'click 786 772\nwait 200\n', do='click 600 600\nwait 300\ntype New words here\nwait 300\nclick 950 680\nwait 900\n', late=False),
+    'words-add': dict(watch=['blue'], before=CONTENT + 'click 736 726\nwait 200\n', do='click 600 600\nwait 300\ntype New words here\nwait 300\nclick 950 680\nwait 900\n', late=False),
     'words-drag-unpicked': dict(watch=['green', 'blue'], drag='green', before=CONTENT, do='move 700 220\nwait 60\n' + pull(700, 220, (720, 600)) + 'wait 900\n'),
     # several at once, copied, and by the right button
     'several-drag': pic(BOTH + pull(600, 330, (700, 520)) + 'wait 1200\n', stray=False),

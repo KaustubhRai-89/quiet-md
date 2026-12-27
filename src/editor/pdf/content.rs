@@ -6,7 +6,7 @@
 use super::edit::{INKS, Rgb, SIZES, Seen, boxed, handles, inside, sized};
 use super::clip::{More, around, meets};
 use super::lift::{Kind, shifted};
-use super::tools::{Frame, Menu, Pick, Row};
+use super::tools::{Frame, Menu, Pick};
 use super::{PdfView, select};
 use crate::design::tooltip::{TipExt, TipSide};
 use crate::design::{Button, ButtonGroupSeparator, MenuItem, MenuSeparator, Pointer as _, Popover, Swatch, Toolbar};
@@ -795,29 +795,18 @@ impl PdfView {
         out
     }
 
-    pub(super) fn content_bar(&self, cx: &mut Context<Self>) -> Option<Row> {
-        if !self.content.on { return None }
-        let sep = || ButtonGroupSeparator::new().my(px(6.));
-        let (words, picture) = (matches!(self.content.tool, Some(New::Words)), matches!(self.content.tool, Some(New::Picture(..))));
-        let undo = |id: &'static str, icon: &'static str, tip: &str, keys: &str, back: bool, n: usize, cx: &mut Context<Self>| Button::ghost(id).icon(icon).disabled(n == 0)
-            .tip_label(crate::design::tooltip::doc_tip(tip, Some(keys), None), TipSide::Above).on_click(cx.listener(move |v, _, _, cx| v.step_edit(back, cx)));
-        let bar = Row::default()
-            .child(Button::ghost("pdf-c-select").icon("pointer").selected(!words && !picture).tip_label(tr("选择", "Select").into(), TipSide::Above).on_click(cx.listener(|v, _, _, cx| { v.content.tool = None; cx.notify() })))
-            .child(sep())
-            .child(Button::ghost("pdf-c-words").editor_icon("type").label(tr("加文字", "Add text")).selected(words).on_click(cx.listener(move |v, _, window, cx| {
+    /// Over the bar while the page's own words and pictures are being changed: what can be added; adding words, how they will look.
+    pub(super) fn content_look(&self, cx: &mut Context<Self>) -> AnyElement {
+        if matches!(self.content.tool, Some(New::Words)) { return self.dress_bar(None, &self.content.look, cx).into_any_element() }
+        Toolbar::new("pdf-c-bar").occlude().cursor(CursorStyle::Arrow).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(Button::ghost("pdf-c-words").editor_icon("type").label(tr("加文字", "Add text")).on_click(cx.listener(|v, _, window, cx| {
                 v.finish_content(cx);
                 window.focus(&v.focus, cx);
-                (v.content.tool, v.content.picked, v.content.crop) = (if words { None } else { Some(New::Words) }, None, None);
+                (v.content.tool, v.content.picked, v.content.crop) = (Some(New::Words), None, None);
                 cx.notify()
             })))
-            .child(Button::ghost("pdf-c-picture").icon("excalidraw/image").label(tr("加图片", "Add picture")).selected(picture).on_click(cx.listener(|v, _, _, cx| { v.finish_content(cx); v.pick_file(Pick::OnPage, cx) })))
-            .child(sep())
-            .child(undo("pdf-c-undo", "arrow-undo", text("撤销"), "⌘ + Z", true, self.edit.undo, cx))
-            .child(undo("pdf-c-redo", "arrow-redo", text("重做"), "⌘ + Shift + Z", false, self.edit.redo, cx))
-            .child(sep())
-            .child(Button::ghost("pdf-c-done").label(tr("完成", "Done")).on_click(cx.listener(|v, _, window, cx| { window.focus(&v.focus, cx); v.edit_content(false, cx) })));
-        let look = words.then(|| self.dress_bar(None, &self.content.look, cx));
-        Some(Row { look: look.map(|l| l.into_any_element()), ..bar })
+            .child(Button::ghost("pdf-c-picture").icon("excalidraw/image").label(tr("加图片", "Add picture")).selected(matches!(self.content.tool, Some(New::Picture(..)))).on_click(cx.listener(|v, _, _, cx| { v.finish_content(cx); v.pick_file(Pick::OnPage, cx) })))
+            .into_any_element()
     }
 
     /// How words look: face, size, weight, colour, where their lines stand.

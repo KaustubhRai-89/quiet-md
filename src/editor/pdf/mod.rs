@@ -186,6 +186,17 @@ fn read(path: &Path, password: Option<&str>) -> Opened {
     }
 }
 
+/// The first page of the file at `path`, `size.0` pixels across and cut at `size.1` down; none if it has a password or can't be read.
+pub(crate) fn first_page(path: &Path, size: (f32, f32)) -> Option<quiet_pdf::Bitmap> {
+    let (doc, _) = read(path, None).ok()?;
+    let p = *doc.pages().first().filter(|p| p.width > 0. && p.height > 0.)?;
+    let scale = size.0 / p.width;
+    let h = (p.height * scale).round().max(1.);
+    let mut req = quiet_pdf::RenderRequest::page(0, scale);
+    if h > size.1 { req = req.region(quiet_pdf::Region { x: 0, y: 0, width: size.0 as u32, height: size.1 as u32 }) }
+    doc.render(&req, None).ok()
+}
+
 impl Editor {
     /// A PDF from a folder: its pages over the whole pane, in place of the document that stands for it.
     pub(super) fn pdf_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {

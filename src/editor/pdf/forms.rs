@@ -477,7 +477,7 @@ impl PdfView {
             .child(Button::ghost("pdf-f-undo").icon("arrow-undo").disabled(self.edit.undo == 0).tip_label(crate::design::tooltip::doc_tip(text("撤销"), Some("⌘ + Z"), None), TipSide::Above).on_click(cx.listener(|v, _, _, cx| v.step_edit(true, cx))))
             .child(Button::ghost("pdf-f-redo").icon("arrow-redo").disabled(self.edit.redo == 0).tip_label(crate::design::tooltip::doc_tip(text("重做"), Some("⌘ + Shift + Z"), None), TipSide::Above).on_click(cx.listener(|v, _, _, cx| v.step_edit(false, cx))))
             .child(sep())
-            .child(Button::ghost("pdf-f-done").label(tr("完成", "Done")).on_click(cx.listener(|v, _, window, cx| { window.focus(&v.focus, cx); v.make_form(false, cx) })));
+            .child(Button::ghost("pdf-f-done").icon("x").tip_label(tr("退出编辑表单", "Stop editing the form").into(), TipSide::Above).on_click(cx.listener(|v, _, window, cx| { window.focus(&v.focus, cx); v.make_form(false, cx) })));
         Some(bar)
     }
 

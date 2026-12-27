@@ -32,6 +32,8 @@ mod numbering;
 mod painter;
 #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 mod pdf;
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+pub(crate) use pdf::first_page as pdf_first_page;
 pub(crate) use pdf::flush_all as flush_pdfs;
 mod place;
 #[cfg(not(any(mobile, target_family = "wasm")))]
@@ -39,10 +41,11 @@ pub(crate) mod picgo;
 mod proof;
 pub(crate) mod props;
 mod reading;
+pub(crate) mod card;
 mod scrollbar;
 pub mod reminder;
 mod html_preview;
-mod render;
+pub(crate) mod render;
 pub(crate) use render::equation_numbers;
 mod subpages;
 pub mod vim;

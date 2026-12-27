@@ -84,7 +84,6 @@ impl PdfView {
     pub(super) fn tools(&self, cx: &mut Context<Self>) -> Option<Row> {
         if !self.can_edit() { return None }
         if self.black.on { return self.black_bar(cx) }
-        if self.content.on { return self.content_bar(cx) }
         if self.forms.on { return self.form_bar(cx) }
         let tool = self.edit.tool.as_ref();
         let pick = |id: &'static str, icon: &'static str, editor: bool, tip: &str, t: Tool, cx: &mut Context<Self>| {
@@ -115,7 +114,7 @@ impl PdfView {
             .child(pick("pdf-t-text", "type", true, tr("文本框", "Text box"), Tool::Text, cx))
             .child(pick("pdf-t-pen", "pen-line", false, tr("画笔", "Pen"), Tool::Pen, cx))
             .child(drop("pdf-t-sign", "pdf-sign", tr("签名", "Signature"), Menu::Signs, matches!(tool, Some(Tool::Sign(_))), cx).icon_end("chevron-down"))
-            .child(Button::ghost("pdf-t-content").icon("pdf-content").tip_label(tr("编辑原有的文字和图片", "Edit the page’s own text and pictures").into(), TipSide::Above).on_click(cx.listener(|v, _, window, cx| { window.focus(&v.focus, cx); v.edit_content(true, cx) })))
+            .child(Button::ghost("pdf-t-content").icon("pdf-content").selected(self.content.on).tip_label(tr("编辑原有的文字和图片", "Edit the page’s own text and pictures").into(), TipSide::Above).on_click(cx.listener(|v, _, window, cx| { window.focus(&v.focus, cx); v.edit_content(!v.content.on, cx) })))
             .child(drop("pdf-t-more", hidden.unwrap_or("ellipsis"), tr("更多工具", "More tools"), Menu::More, hidden.is_some(), cx))
             .child(ButtonGroupSeparator::new().my(px(6.)))
             .child(undo("pdf-t-undo", "arrow-undo", text("撤销"), "⌘ + Z", true, self.edit.undo + self.wet().is_some() as usize, cx))
@@ -125,6 +124,8 @@ impl PdfView {
             let line = matches!(s, Style::Pen | Style::Shape) && !matches!(tool, Some(Tool::Tick(_)));
             self.look_bar("pdf-look", s, l.color, line.then_some(l.width), (s == Style::Shape && matches!(tool, Some(Tool::Box(_)))).then_some(l.fill), (s == Style::Words).then_some(size), vec![], cx).into_any_element()
         });
+        // on until pressed again, or another tool is taken: what is changed is saved as it is
+        if self.content.on { row.look = Some(self.content_look(cx)) }
         Some(row)
     }
 
@@ -203,7 +204,7 @@ impl PdfView {
         let row = |id: usize, icon: &'static str, label: &str, t: Tool, cx: &mut Context<Self>| tool_row(id, icon, label, t, tool.as_ref(), cx);
         let list = Popover::new("pdf-tool-menu").menu().modal(move |_, cx| { let _ = me.update(cx, |v, cx| { v.edit.menu = None; cx.notify() }); });
         let (list, rows, seps) = match m {
-            _ if self.content.on => self.content_menu(m, list, cx),
+            _ if self.content.on && !matches!(m, Menu::Marks | Menu::Signs | Menu::Stamps | Menu::More) => self.content_menu(m, list, cx),
             Menu::Family | Menu::Align | Menu::Opacity | Menu::Picture => return None,
             Menu::Marks => (list.w(px(crate::design::menu_w::SM))
                 .child(row(0, "pdf-highlight", tr("高亮", "Highlight"), Tool::Mark(Markup::Highlight), cx))
