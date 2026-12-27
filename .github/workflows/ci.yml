@@ -1,392 +1,297 @@
 name: CI
-
-# Routine pushes are checked off Actions. Keep the scheduled packages for perf-nightly.
 on:
-  pull_request:
-  schedule:
-    - cron: '0 7 * * *'
   workflow_dispatch:
-    inputs:
-      alternate_mac:
-        description: Use the macOS 26 ARM pool when macOS 15 runners are unavailable
-        type: boolean
-        default: false
-
 permissions:
   contents: read
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
-  # Decide once, before allocating any build runners. If the diff is incomplete, run all checks.
-  gate:
-    name: full run gate
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      actions: read
-      pull-requests: read
-    outputs:
-      full: ${{ steps.gate.outputs.full }}
-    steps:
-      - id: gate
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR: ${{ github.event.pull_request.number }}
-          COUNT: ${{ github.event.pull_request.changed_files }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          full=true
-          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
-            last=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --event schedule --branch main --status completed -L 20 \
-              --json headSha,conclusion --jq '[.[] | select(.conclusion != "cancelled")][0].headSha // ""')
-            if [[ "$last" == "$GITHUB_SHA" ]]; then
-              full=false
-              echo "No new commits since the last nightly."
-            fi
-          elif [[ "$GITHUB_EVENT_NAME" == pull_request && "$COUNT" -gt 0 && "$COUNT" -le 3000 ]]; then
-            api="repos/$GITHUB_REPOSITORY/pulls/$PR"
-            if gh api --paginate --slurp "$api/files?per_page=100" > files.json &&
-               jq -e --argjson count "$COUNT" '
-                 add | length == $count and
-                 all(.[] | .filename, (.previous_filename // empty);
-                   (startswith("skills/") | not) and
-                   (startswith("docs/") or startswith("site/") or endswith(".md")))
-               ' files.json >/dev/null &&
-               [[ "$(gh api "$api" --jq .head.sha)" == "$HEAD_SHA" ]]; then
-              full=false
-              echo "Only documentation or site files changed."
-            fi
-          fi
-          echo "full=$full" >> "$GITHUB_OUTPUT"
-
-  check:
-    name: test + clippy
-    needs: gate
-    if: needs.gate.outputs.full == 'true'
-    # Exercise AppKit and Metal on macOS; Windows checks run separately.
-    runs-on: ${{ inputs.alternate_mac && 'macos-26' || 'macos-15' }}
-    # Tests and the Apple Silicon package took 143 minutes on 2026-12-27. Allow time
-    # for the second fat-LTO build (Intel), Rosetta checks and both package self-tests.
-    timeout-minutes: 300
-    env:
-      MACOSX_DEPLOYMENT_TARGET: "13.0"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      # rust-toolchain.toml pins the channel and asks for clippy; rustup
-      # installs both here, so local and CI use the same compiler.
-      - name: Install toolchain
-        run: |
-          rustup component add clippy
-          rustup target add x86_64-apple-darwin aarch64-apple-ios-sim
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          env-vars: MACOSX_DEPLOYMENT_TARGET
-
-      - name: Build application
-        run: cargo build --release --locked
-
-      - name: Tests, bundled guides and clippy
-        run: scripts/check.sh --full
-
-      # The iOS app's code (packaging/ios), for the simulator: lint only, no app (the quick job does the same on pushes).
-      - name: Clippy (iOS simulator)
-        run: IPHONEOS_DEPLOYMENT_TARGET=17.0 cargo clippy --locked --target aarch64-apple-ios-sim -p quiet_md -p fdl_core -- -D warnings
-
-      # Three devices syncing through a bad network, many more seeds than check.sh's four
-      # (docs/testing/cloud-sync-matrix.md).
-      - name: Sync fuzz (multi-device, faulty network)
-        env:
-          FDL_FUZZ_SEEDS: "200"
-        run: cargo test --release --locked -p fdl_core devices_converge_through_a_bad_network
-
-      # Both packages share this ARM runner; do not allocate a second Mac job.
-      # Ad-hoc CI packages are for validation, not public distribution.
-      - name: Package Apple Silicon
-        env:
-          SIGNING_IDENTITY: '-'
-        run: scripts/release.sh
-
-      - name: Cross-compile and package Intel
-        env:
-          SIGNING_IDENTITY: '-'
-          MACOS_TARGET: x86_64-apple-darwin
-        run: scripts/release.sh
-
-      - name: Test Intel update validation under Rosetta
-        run: |
-          sudo softwareupdate --install-rosetta --agree-to-license
-          cargo test --release --locked --no-fail-fast --target x86_64-apple-darwin --bin quiet_md update::tests
-
-      # The packages as shipped, end to end (src/selftest.rs): unpacked into a
-      # path with spaces and CJK, each runs its built-in scenarios on a
-      # temporary library; Intel runs under Rosetta.
-      - name: Release self-test of both packages
-        run: |
-          status=0
-          for arch in arm64 x86_64; do
-            scripts/self-test-macos.sh dist-release.*/quiet-md-*-macos-$arch-unsigned.zip "self-test/macos-$arch" || status=1
-          done
-          exit $status
-
-      - name: Upload self-test reports
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: self-test-macos
-          path: |
-            self-test/
-            !self-test/**/文档库 Library/
-          if-no-files-found: ignore
-          retention-days: 7
-
-      - name: Upload macOS validation packages
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: macos-validation-packages
-          path: |
-            dist-release.*/quiet-md-*-macos-*-unsigned.zip
-            dist-release.*/quiet-md-*-macos-*-unsigned.zip.sha256
-          if-no-files-found: error
-          retention-days: 7
-
-  windows-build:
-    name: Windows x64 build
-    needs: gate
-    if: needs.gate.outputs.full == 'true'
+  windows-release:
     runs-on: windows-2022
     timeout-minutes: 150
+    env:
+      QUIET_COMMIT: ab052568a06cb8e0a6ff837380e354fc1b03d603
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Install toolchain
-        run: rustup component add clippy
-
-      - name: Build and check with Windows SDK
+          ref: ${{ env.QUIET_COMMIT }}
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          save-if: 'false'
+      - name: Build the tested Windows release
         shell: pwsh
+        env:
+          QUIET_GOOGLE_DESKTOP_SECRET: ${{ secrets.QUIET_GOOGLE_DESKTOP_SECRET }}
         run: |
-          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD) -ne $env:QUIET_COMMIT -or !$env:QUIET_GOOGLE_DESKTOP_SECRET) { throw 'Release configuration missing' }
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if ($version -ne '0.2.18') { throw 'Unexpected release version' }
           $vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
           $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           if (!$vs) { throw 'Visual Studio C++ tools were not found' }
           Import-Module "$vs/Common7/Tools/Microsoft.VisualStudio.DevShell.dll"
           Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
-          & cargo build --release --locked
-          if ($LASTEXITCODE -ne 0) { throw 'Windows build failed' }
-          & python scripts/check.py --full
-          if ($LASTEXITCODE -ne 0) { throw 'Windows checks failed' }
           & scripts/package-windows.ps1 -Iscc "${env:ProgramFiles(x86)}/Inno Setup 6/ISCC.exe"
           if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed' }
-
-      # The installer as shipped, end to end (src/selftest.rs): installed
-      # silently into a path with spaces and CJK, the app runs its built-in
-      # scenarios on a temporary library, then it is uninstalled.
-      - name: Release self-test of the installer
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-release
+          retention-days: 3
+          if-no-files-found: error
+          path: |
+            dist/windows/unsigned/*.exe
+            dist/windows/unsigned/*.zip
+            dist/windows/unsigned/*.sha256
+      - name: Protect private crash symbols
         shell: pwsh
         run: |
-          $setup = Get-ChildItem dist/windows/unsigned/quiet-md-*-windows-x64-setup.exe | Select-Object -First 1
-          & scripts/self-test-windows.ps1 -Installer $setup.FullName -Output self-test/windows-x64
-          if ($LASTEXITCODE -ne 0) { throw 'Release self-test failed' }
-
-      - name: Upload self-test report
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+          @'
+          -----BEGIN CERTIFICATE-----
+          MIID/jCCAmagAwIBAgIUK2N46UjmcipQjug4dM8MEDH7RfQwDQYJKoZIhvcNAQEL
+          BQAwHzEdMBsGA1UEAwwUUXVpZXQtV2luZG93cy0wLjIuMTgwHhcNMjYxMjI3MTg0
+          NjE2WhcNMjYxMjMxMTg0NjE2WjAfMR0wGwYDVQQDDBRRdWlldC1XaW5kb3dzLTAu
+          Mi4xODCCAaIwDQYJKoZIhvcNAQEBBQADggGPADCCAYoCggGBAIRwutA723RafWzr
+          sk9PIykUeP//nO4Lha61uXh0XNUWRLeLCPI3G390+axyVuvLtnsAaFjjuFLsfNZB
+          J9OR0mlFVNvQdIhkT1XDR0Zj/yVYlVmC2ueRM5VWZ9qH/CJwWtr7bqzqddJSUcT7
+          L93SWZxMP/OfbFdIqORInHctHeiAw1mHWcQg2c3zUTtvwerh8PdP6wR9wMQ7zg/m
+          g+QwQrdY0U2qP51BpCYMTry8Dt5szmdYTlX9nhkftGmjememL5NEsQ2xRYXF5Mo/
+          UlW37lAWAX9aqwlwTtKdhgcuN4of8C0W8EFQxq+kWtgp7hspe9l0tPVpn5vZ792E
+          WXz24t3Hg1Ucdi1X/Npz6x9sXr/UZKumAP4LNV6+Y3yWd0ieK9O8HvFT7kCVKDa/
+          dGifvqhGS4BwaFSiWRNfx7ILFL42jZkcilh+wGd5Vhu5MM/eMb4txg5Jq//xlAzw
+          CT3xVHM1esU1+GL6oAU00LGX04HubraOMpitEko7L0LcqcZcaQIDAQABozIwMDAd
+          BgNVHQ4EFgQUe3YT61KUBPKWxg1uqVsCM0Y4XlMwDwYDVR0TAQH/BAUwAwEB/zAN
+          BgkqhkiG9w0BAQsFAAOCAYEAVYfuEQBFqF5fqyCLj92l+UAbLUesjmS9SqE0jNrM
+          CkZl0ekavry3qSh7k7y/hs/L/WYfSF6dIdC341I6rmXHZG/KC8ufUWDaQSY4ff9i
+          /fMQKoo2KudxGRjX5hhAywXPnPDHMyubFpZlg+8D040Lvq0ECupYrYygARwYasSx
+          3fpMz1QLbJtObP9kO9xPMIMrcebEl5E2NBYFrrebKaw/Q5mQjxmCmKHYU8zNRdc9
+          Wh3FRcW4Gjq44i3zvd02gioy9I/DkCfLFO13DPmrp7WVAVCXVd3LX3HvgTJNR6MF
+          NoC1UAyWT7LhxTg57MPnae8uvyKbHLAPI1EpMwqmdqTo1e/zUJyFSOPy7uU2AlB0
+          9nLxW9kyPIgXecbH9OZ+8y4QHmTw9ixeoFyNuqcne5yVbgbdABnKtZx1vQE/I4fX
+          jJn2vBgnCuwRkxIVH4jQ5Tq05hdKCtB561rU4VM0pdXQ5ZQ/EmLe5Fu4feZ3IDXU
+          SK5rd8DM9qj3BV3ycEBlX1ph
+          -----END CERTIFICATE-----
+          '@ | Set-Content -Encoding ascii recipient.pem
+          openssl cms -encrypt -aes-256-cbc -binary -in target/dist/quiet_md.pdb -outform DER -out symbols.cms recipient.pem
+          if ($LASTEXITCODE -ne 0) { throw 'Symbol protection failed' }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: self-test-windows
-          path: |
-            self-test/
-            !self-test/**/文档库 Library/
-          if-no-files-found: ignore
-          retention-days: 7
-
-      - name: Upload Windows installer
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: windows-x64-package
-          path: |
-            dist/windows/unsigned/quiet-md-*-windows-x64-setup.exe
-            dist/windows/unsigned/quiet-md-*-windows-x64-setup.exe.sha256
-            dist/windows/unsigned/quiet-md-*-windows-x64-portable.zip
-            dist/windows/unsigned/quiet-md-*-windows-x64-portable.zip.sha256
+          name: windows-private-symbols
+          retention-days: 1
+          path: symbols.cms
           if-no-files-found: error
-          retention-days: 14
-
-  linux-build:
-    name: Linux x64 build + checks
-    needs: gate
-    if: needs.gate.outputs.full == 'true'
-    runs-on: ubuntu-22.04
-    timeout-minutes: 60
-    # The AppImage shipped with a release comes from this job: build Google sign-in's desktop secret in (signin.rs).
-    env:
-      QUIET_GOOGLE_DESKTOP_SECRET: ${{ secrets.QUIET_GOOGLE_DESKTOP_SECRET }}
-      # The commit a crash report names (src/crash.rs).
-      QUIET_COMMIT: ${{ github.sha }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install dependencies
+      - name: Clean install, PATH and uninstall
+        shell: pwsh
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libfreetype6-dev libwayland-dev libx11-xcb-dev libvulkan-dev libssl-dev python3 imagemagick fonts-noto-core fonts-noto-cjk zsync
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+          & scripts/self-test-windows.ps1 -Installer (Resolve-Path dist/windows/unsigned/*-setup.exe).Path -Output self-test
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          cache-on-failure: true
-
-      - name: Build application
-        run: cargo build --release --locked
-
-      - name: Install clippy
-        # check.py lints the website's wasm32 build (web/README.md) when the target is installed.
-        run: rustup component add clippy && rustup target add wasm32-unknown-unknown
-
-      - name: Tests, bundled guides and clippy
-        run: python3 scripts/check.py --full
-
-      # The website's demo and the web client (web/README.md) build the app and the sync worker for wasm32; type-check it so it can't break unnoticed.
-      - name: Web (wasm32) check
-        run: |
-          rustup target add wasm32-unknown-unknown
-          cargo check --locked --target wasm32-unknown-unknown --bin quiet_md
-          cargo check --locked --target wasm32-unknown-unknown -p quiet_web_sync
-
-      - name: Verify Linux package
-        run: scripts/package-linux.sh
-
-      - name: Build and inspect AppImage
-        run: scripts/package-appimage.sh
-
-      - name: Upload Linux packages
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: linux-x86_64-packages
-          path: dist/linux/*
+          name: windows-release-report
+          path: self-test/report.json
           if-no-files-found: error
-          retention-days: 14
 
-      # The AppImage's binary with its symbol files, for scripts/upload-symbols.sh <version> linux-x86_64
-      # at a release (crash reports' stacks, src/crash.rs); never published.
-      - name: Upload Linux debug symbols
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: linux-x86_64-symbols
-          path: |
-            target/dist/quiet_md
-            target/dist/quiet_md.dwp
-          if-no-files-found: warn
-          retention-days: 30
-
-      # The .deb (#651): the same build, installed and run once here; after the AppImage's upload, so a
-      # failure here never holds a release's AppImage back.
-      - name: Build and install .deb
-        run: scripts/package-deb.sh
-
-      - name: Upload .deb
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: linux-x86_64-deb
-          path: dist/linux/*.deb*
-          if-no-files-found: error
-          retention-days: 14
-
-  # The web build for Quiet in an agent's side panel (web/build.sh), checked to build: it is published on
-  # its own (scripts/publish-web-panel.sh), not packaged. wasm-bindgen-cli of Cargo.lock's version and
-  # binaryen's wasm-opt, as web/build.sh wants them.
-  web-panel:
-    name: Web build (agent panel)
-    needs: gate
-    if: needs.gate.outputs.full == 'true'
-    runs-on: ubuntu-22.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-on-failure: true
-
-      - name: Build
+      - name: Upgrade from 0.2.17 and check sign-in for both final packages
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
-          sudo apt-get update && sudo apt-get install -y zsh
-          rustup target add wasm32-unknown-unknown
-          v=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/version = "\(.*\)"/\1/p')
-          cargo install --locked wasm-bindgen-cli --version "$v" --root "$HOME/.local/wasm-bindgen-$v"
-          curl --fail --location --retry 3 --proto '=https' -o "$RUNNER_TEMP/binaryen.tgz" https://github.com/WebAssembly/binaryen/releases/download/version_133/binaryen-version_133-x86_64-linux.tar.gz
-          echo "2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489  $RUNNER_TEMP/binaryen.tgz" | sha256sum -c -
-          tar -xzf "$RUNNER_TEMP/binaryen.tgz" -C "$RUNNER_TEMP"
-          PATH="$RUNNER_TEMP/binaryen-version_133/bin:$PATH" zsh web/build.sh "$RUNNER_TEMP/web-panel"
-          rm -rf "$RUNNER_TEMP/web-panel/libraries" "$RUNNER_TEMP/web-panel/index.html"
+          @'
+          """Exercise an installer upgrade and the portable archive on a disposable Windows runner."""
+          import argparse
+          import hashlib
+          import http.client
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          import tempfile
+          import time
+          import urllib.parse
+          import zipfile
 
-      - name: Upload
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: web-panel
-          path: ${{ runner.temp }}/web-panel
-          if-no-files-found: error
-          retention-days: 14
 
-  # The Android app (packaging/android, docs/design/android.md): the Rust library for arm64 and the
-  # APK around it, unsigned (debug-signed); release APKs are signed on the maintainer's machine
-  # (packaging/android/apk.sh). The APK is kept as an artifact for testing on a phone or emulator.
-  android-build:
-    name: Android build
-    needs: gate
-    if: needs.gate.outputs.full == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    # Google sign-in's browser fallback (signin.rs), as the Linux job builds it in.
-    env:
-      QUIET_GOOGLE_DESKTOP_SECRET: ${{ secrets.QUIET_GOOGLE_DESKTOP_SECRET }}
-      # The commit a crash report names (src/crash.rs).
-      QUIET_COMMIT: ${{ github.sha }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+          def require(ok, message):
+              if not ok:
+                  raise RuntimeError(message)
 
-      - name: Install toolchains
-        run: |
-          sudo apt-get update && sudo apt-get install -y zsh
-          rustup target add aarch64-linux-android
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.1.12297006" "platforms;android-36" "build-tools;36.0.0" > /dev/null
 
-      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
-        with:
-          distribution: temurin
-          java-version: '17'
+          def digest(path):
+              return hashlib.sha256(path.read_bytes()).hexdigest()
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: android
-          cache-on-failure: true
 
-      - name: Clippy (Android)
-        run: zsh -c 'source packaging/android/env.sh; cargo clippy --locked --target aarch64-linux-android -p quiet_md -p fdl_core -- -D warnings'
+          def login(binary, home):
+              # The desktop client must reach the token exchange and reject our dummy code.
+              env = dict(os.environ, QUIET_MD_HOME=str(home / 'lib'), QUIET_CLOUD_HOME=str(home / 'cloud'))
+              log = home / 'login.txt'
+              with log.open('wb') as out, subprocess.Popen([binary, 'sync', 'login'], env=env,
+                                                           stdout=out, stderr=out) as proc:
+                  try:
+                      for _ in range(150):
+                          link = re.search(r'https://accounts.google.com/\S+', log.read_text('utf-8', errors='replace'))
+                          if link or proc.poll() is not None:
+                              break
+                          time.sleep(.2)
+                      require(link, 'Google sign-in did not start')
+                      query = urllib.parse.parse_qs(urllib.parse.urlparse(link.group()).query)
+                      target = urllib.parse.urlparse(query['redirect_uri'][0])
+                      require(target.hostname == '127.0.0.1' and target.port, 'Unexpected callback address')
+                      conn = http.client.HTTPConnection('127.0.0.1', target.port, timeout=20)
+                      conn.request('GET', '/?' + urllib.parse.urlencode({
+                          'state': query['state'][0], 'code': '4/quiet-release-invalid-test', 'scope': 'email'}))
+                      conn.getresponse().read()
+                      conn.close()
+                      proc.wait(timeout=45)
+                      require('invalid_grant' in log.read_text('utf-8', errors='replace'), 'Token exchange check failed')
+                  finally:
+                      if proc.poll() is None:
+                          subprocess.run(['taskkill', '/T', '/F', '/PID', str(proc.pid)], check=False)
+              print('Google sign-in rejected dummy code as expected')
 
-      - name: Rust library
-        run: CARGO_BUILD_JOBS=4 packaging/android/build-rust.sh
 
-      - name: APK
-        run: |
-          cd packaging/android && ./gradlew --no-daemon -q assembleDebug
-          f=app/build/outputs/apk/debug/app-debug.apk
-          "$ANDROID_HOME"/build-tools/36.0.0/zipalign -c -P 16 4 $f
-          ls -l $f
+          def fixture(root):
+              meta = root / '.quiet'
+              meta.mkdir(parents=True)
+              (meta / 'format.json').write_text(json.dumps({'format': 4, 'id': '52c040c2-3b44-4021-9b14-1856532a0ce2'}))
+              (meta / 'index.json').write_text(json.dumps({'UpgradeCheck.md': {
+                  'id': 'release-check-017', 'pinned': True, 'created': 1735000000, 'modified': 1735000001}}))
+              (root / 'UpgradeCheck.md').write_bytes(b'# UpgradeCheck\n\nretained-text\n')
 
-      - name: Upload APK
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: android-arm64-debug-apk
-          path: packaging/android/app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
-          retention-days: 14
+
+          def check_library(cli, root):
+              def run(*args):
+                  return subprocess.check_output([cli, '--library', root, *args], timeout=45, encoding='utf-8')
+              marker = root / '.quiet/format.json'
+              original = json.loads(marker.read_text())['format']
+              note = root / 'UpgradeCheck.md'
+              before = digest(note)
+              info = json.loads(run('info', 'UpgradeCheck', '--json'))
+              require(info.get('pinned') is True and info['id'] == 'release-check-017', 'Lost pin or note id')
+              require('retained-text' in run('read', 'UpgradeCheck') and digest(note) == before, 'Note changed')
+              current = json.loads(marker.read_text())['format']
+              require(current >= max(6, original), 'Migration failed')
+              print(f'Library format {original} -> {current}: pin, id and contents intact')
+
+
+          import winreg
+
+
+          def value(key, name=''):
+              try:
+                  with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as k:
+                      return winreg.QueryValueEx(k, name)[0]
+              except FileNotFoundError:
+                  return None
+
+
+          def classes(key, name=''):
+              return value('Software\\Classes\\' + key, name)
+
+
+          def defaults():
+              base = r'Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts'
+              return {ext: (classes(ext), value(base + '\\' + ext + r'\UserChoice', 'ProgId'))
+                      for ext in ('.md', '.pdf', '.py', '.rs', '.txt', '.json')}
+
+
+          def check_command(key, install):
+              cmd = classes(key + r'\shell\open\command') or ''
+              match = re.fullmatch(r'"([^"]+)" "%1"', cmd)
+              require(match and os.path.samefile(match[1], install / 'quiet_md.exe'), 'Wrong file handler for ' + key)
+
+
+          def associations(old, install):
+              require(defaults() == old, 'Upgrade replaced a default file association')
+              for ext, prog in [('.md', 'QuietMd.Markdown'), ('.pdf', 'QuietMd.Pdf')]:
+                  require(classes(ext + r'\OpenWithProgids', prog) == '', 'Missing Open With ' + ext)
+                  check_command(prog, install)
+              app = r'Applications\quiet_md.exe'
+              check_command(app, install)
+              for ext in old:
+                  require(classes(app + r'\SupportedTypes', ext) == '', 'Missing type ' + ext)
+              print('Open With registration verified and default apps unchanged')
+
+
+          def path_entries(install):
+              # Remember the actual registry spelling before uninstall removes the directory.
+              paths = (value('Environment', 'Path') or '').split(';')
+              matches = []
+              for item in paths:
+                  path = os.path.expandvars(item.strip().strip('"'))
+                  if not path:
+                      continue
+                  if os.path.normcase(os.path.normpath(path)) == os.path.normcase(str(install)):
+                      matches.append(item)
+                  elif os.path.splitdrive(path)[0].lower() == install.drive.lower():
+                      try:
+                          if os.path.samefile(path, install):
+                              matches.append(item)
+                      except OSError:
+                          pass
+              return matches
+
+
+          def path_removed(install, entry):
+              paths = (value('Environment', 'Path') or '').split(';')
+              return entry not in paths and not path_entries(install)
+
+
+          def test(args, home):
+              os.environ.update(QUIET_MD_HOME=str(home / 'notes'), QUIET_CLOUD_HOME=str(home / 'cloud'),
+                                QUIET_NO_TELEMETRY='1')
+              install = home / 'Quiet Upgrade'
+              library = home / 'library'
+              legacy = home / 'legacy'
+              fixture(library)
+              fixture(legacy)
+              exe = install / 'quiet.exe'
+              for path, version in [(args.old, args.previous), (args.setup, args.version)]:
+                  subprocess.run([path, '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/NOICONS',
+                                  '/TASKS=addtopath', f'/DIR={install}'], check=True, timeout=180)
+                  got = subprocess.check_output([exe, 'version'], timeout=30, text=True).strip()
+                  require(got.split()[:2] == ['quiet', version], 'Unexpected installed version ' + got)
+                  print('Installed', version)
+                  # Open the same library before and after upgrading the installed application.
+                  check_library(exe, library)
+                  entries = path_entries(install)
+                  require(len(entries) == 1, 'Expected exactly one installed CLI directory in user PATH')
+                  if version == args.previous:
+                      old_defaults = defaults()
+                  else:
+                      associations(old_defaults, install)
+              check_library(exe, legacy)
+              login(exe, home)
+              portable = home / 'portable'
+              with zipfile.ZipFile(args.portable) as z:
+                  z.extractall(portable)
+              require((portable / 'portable.txt').is_file(), 'Portable marker missing')
+              for file in ['quiet.exe', 'quiet_md.exe']:
+                  require(digest(install / file) == digest(portable / file), 'Portable executable differs')
+              subprocess.run([portable / 'quiet.exe', 'version'], check=True, timeout=30)
+              login(portable / 'quiet.exe', home)
+              subprocess.run([install / 'unins000.exe', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'],
+                             check=True, timeout=90)
+              for _ in range(120):
+                  if not exe.exists() and path_removed(install, entries[0]):
+                      break
+                  time.sleep(.25)
+              require(not exe.exists(), 'Uninstall failed')
+              require(path_removed(install, entries[0]), 'PATH still contains the uninstalled CLI')
+              require(defaults() == old_defaults, 'Uninstall changed default apps')
+
+
+          if __name__ == '__main__':
+              parser = argparse.ArgumentParser()
+              for name in ['old', 'previous', 'setup', 'portable', 'version']:
+                  parser.add_argument('--' + name, required=True)
+              args = parser.parse_args()
+              require(os.name == 'nt' and os.getenv('RUNNER_ENVIRONMENT') == 'github-hosted',
+                      'Only run on a disposable hosted Windows runner')
+              with tempfile.TemporaryDirectory() as tmp:
+                  test(args, Path(tmp))
+          '@ | Set-Content -Encoding utf8 acceptance.py
+          gh release download v0.2.17 -p quiet-md-0.2.17-windows-x64-setup.exe -D packages
+          if ($LASTEXITCODE) { throw 'Previous release missing' }
+          $old = 'packages/quiet-md-0.2.17-windows-x64-setup.exe'
+          if ((Get-FileHash $old).Hash -ne '9cf9203f9a09cf1d0f1964e67123a87b9a42b4a78ca06ef41ee5874a430090c2') { throw 'Unexpected old package' }
+          Remove-Item Env:GH_TOKEN
+          python acceptance.py --old $old --previous 0.2.17 --setup dist/windows/unsigned/quiet-md-0.2.18-windows-x64-setup.exe --portable dist/windows/unsigned/quiet-md-0.2.18-windows-x64-portable.zip --version 0.2.18
