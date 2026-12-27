@@ -123,7 +123,9 @@ pub fn changed(path: &Path, base: &Base) -> bool {
 /// link. `base`: `None` writes whatever is there now (the person chose theirs over the other change).
 pub fn save(path: &Path, text: &str, format: Format, base: Option<&Base>) -> Result<Base, SaveError> {
     let other = |e: std::io::Error| SaveError::Other(e.to_string());
-    if base.is_some_and(|b| changed(path, b)) { return Err(SaveError::Changed) }
+    // Its bytes, not only its length and time: another program's write as long, in the same tick of the
+    // clock (some 15 ms on Windows, 2 s on a FAT disk), would be written over.
+    if base.is_some_and(|b| changed(path, &Base { stamp: None, sha: b.sha })) { return Err(SaveError::Changed) }
     let bytes = encode(text, format)?;
     let sha = sha(&bytes);
     // (one gone, saved all the same: made again)
@@ -168,6 +170,17 @@ mod tests {
             save(&p, &format!("{}x", l.text), l.format, Some(&base)).unwrap();
             assert!(std::fs::read(&p).unwrap().starts_with(b));
         }
+    }
+
+    /// As long, and with the time it had: still another's change.
+    #[test]
+    fn a_change_of_the_same_length_and_time_is_kept() {
+        let (_d, p) = at("a.txt", b"ours\n");
+        let (l, was) = (load(&p).unwrap(), std::fs::metadata(&p).unwrap().modified().unwrap());
+        std::fs::write(&p, "them\n").unwrap();
+        std::fs::File::options().write(true).open(&p).unwrap().set_modified(was).unwrap();
+        assert!(matches!(save(&p, "ours 2\n", l.format, Some(&l.base)), Err(SaveError::Changed)));
+        assert_eq!(std::fs::read(&p).unwrap(), b"them\n");
     }
 
     /// Changed by another program since it was read: not written over, unless asked to.
