@@ -156,7 +156,9 @@ jobs:
     needs: gate
     if: needs.gate.outputs.full == 'true'
     runs-on: windows-2022
-    timeout-minutes: 75
+    # Clippy and the tests took 53 minutes on 2026-12-28; the installer's fat-LTO build was cut off at 75,
+    # 22 minutes in, before the installer and its self-test.
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
