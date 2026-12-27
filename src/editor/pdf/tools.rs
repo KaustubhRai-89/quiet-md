@@ -18,7 +18,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(super) enum Menu { Marks, Stamps, Signs, /// The tools that aren't on the bar, and what is done to the file.
+pub(super) enum Menu { Marks, /// A highlight's colours, over words selected.
+    Lights, Stamps, Signs, /// The tools that aren't on the bar, and what is done to the file.
     More, Size, Family, Align, Opacity, Picture }
 /// The open submenu of `Menu::More`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -104,14 +105,13 @@ impl PdfView {
             Some(Tool::Box(Outline::Rectangle)) => Some("shape-square"), Some(Tool::Box(Outline::Oval)) => Some("shape-circle"),
             Some(Tool::Line { arrow: false }) => Some("shape-line"), Some(Tool::Line { arrow: true }) => Some("excalidraw/arrow"),
             Some(Tool::Callout) => Some("pdf-callout"), Some(Tool::Tick(Tick::Check)) => Some("check"), Some(Tool::Tick(Tick::Cross)) => Some("x"), Some(Tool::Tick(Tick::Dot)) => Some("circle-filled"),
-            Some(Tool::Eraser) => Some("eraser"), Some(Tool::Stamp(_)) => Some("pdf-stamp"), Some(Tool::Picture | Tool::File) => Some("excalidraw/image"),
+            Some(Tool::Eraser) => Some("eraser"), Some(Tool::Note) => Some("sticky-note"), Some(Tool::Stamp(_)) => Some("pdf-stamp"), Some(Tool::Picture | Tool::File) => Some("excalidraw/image"),
             _ => None,
         };
         let undo = |id: &'static str, icon: &'static str, tip: &str, keys: &str, back: bool, n: usize, cx: &mut Context<Self>| Button::ghost(id).icon(icon).disabled(n == 0)
             .tip_label(crate::design::tooltip::doc_tip(tip, Some(keys), None), TipSide::Above).on_click(cx.listener(move |v, _, _, cx| v.step_edit(back, cx)));
         let mut row = Row::default()
             .child(drop("pdf-t-mark", marks, tr("标记文字", "Mark text"), Menu::Marks, matches!(tool, Some(Tool::Mark(_) | Tool::Marker)), cx).icon_end("chevron-down"))
-            .child(pick("pdf-t-note", "sticky-note", false, tr("便签", "Note"), Tool::Note, cx))
             .child(pick("pdf-t-text", "type", true, tr("文本框", "Text box"), Tool::Text, cx))
             .child(pick("pdf-t-pen", "pen-line", false, tr("画笔", "Pen"), Tool::Pen, cx))
             .child(drop("pdf-t-sign", "pdf-sign", tr("签名", "Signature"), Menu::Signs, matches!(tool, Some(Tool::Sign(_))), cx).icon_end("chevron-down"))
@@ -211,6 +211,11 @@ impl PdfView {
                 .child(row(2, "strikethrough", tr("删除线", "Strikethrough"), Tool::Mark(Markup::StrikeOut), cx))
                 .child(MenuSeparator::new())
                 .child(row(3, "pdf-marker", tr("荧光笔", "Freehand highlighter"), Tool::Marker, cx)), 4, 1),
+            Menu::Lights => {
+                let last = edit::look(Style::Light).0.color;
+                (list.child(div().h(px(menu::ROW_H)).px(px(8.)).flex().items_center().gap(px(6.)).children(LIGHTS.into_iter().enumerate().map(|(i, c)| Swatch::new(("pdf-sel-light", i), hsla(c)).sized(20.).selected(c == last).cursor_control()
+                    .on_click(cx.listener(move |v, _, _, cx| { v.edit.menu = None; v.mark_selection(Markup::Highlight, Some(c), cx) }))))), 1, 0)
+            }
             // a stamp's own words, typed
             Menu::Stamps => {
                 let f = self.stamp_words.as_ref().map(|(f, _)| f.clone())?;
@@ -243,6 +248,7 @@ impl PdfView {
                 (list.w(px(crate::design::menu_w::SM))
                     .child(more(More::Shapes, "shape-square", tr("形状", "Shapes"), cx))
                     .child(more(More::Stamps, "pdf-stamp", tr("图章", "Stamp"), cx))
+                    .child(row(21, "sticky-note", tr("便签", "Note"), Tool::Note, cx).on_hover(rest(None)))
                     .child(row(20, "eraser", tr("橡皮", "Eraser"), Tool::Eraser, cx).on_hover(rest(None)))
                     .child(MenuItem::new("pdf-add-image").icon("excalidraw/image").label(tr("插入图片", "Insert a picture")).on_hover(rest(None)).on_click(cx.listener(|v, _, _, cx| v.pick_file(Pick::Picture, cx))))
                     .child(MenuItem::new("pdf-add-file").editor_icon("paperclip").label(tr("插入附件", "Attach a file")).on_hover(rest(None)).on_click(cx.listener(|v, _, _, cx| v.pick_file(Pick::File, cx))))
@@ -250,7 +256,7 @@ impl PdfView {
                     .child(super::side::act_row("pdf-s-black", "pdf-blackout", tr("涂黑", "Black out"), |v, _, cx| v.black_out(true, cx), cx).on_hover(rest(None)))
                     .child(super::side::act_row("pdf-s-form", "ft-check", tr("编辑表单", "Edit form"), |v, _, cx| v.make_form(true, cx), cx).on_hover(rest(None)))
                     .child(MenuSeparator::new())
-                    .child(more(More::File, "doc-pdf", tr("页面和文件", "Pages and file"), cx)), 8, 2)
+                    .child(more(More::File, "doc-pdf", tr("页面和文件", "Pages and file"), cx)), 9, 2)
             }
             Menu::Size => {
                 let now = self.edit.picked.and_then(|at| self.mark(at)).and_then(|m| m.size).unwrap_or(edit::look(Style::Words).1);
@@ -407,7 +413,7 @@ impl PdfView {
         // beside the pages, with the others (`notes`)
         if self.notes_shown() { return None }
         let c = self.edit.card.as_ref()?;
-        let (page, r) = match c.of { Of::New(n, p) => (n, Rect { x0: p.0, y0: p.1, x1: p.0 + 20., y1: p.1 + 20. }), Of::Mark(at) => (at.0, self.mark(at)?.rect) };
+        let (page, r) = match c.of { Of::New(n, p) => (n, Rect { x0: p.0, y0: p.1, x1: p.0 + 20., y1: p.1 + 20. }), Of::Words(sel) => self.first_words(&sel)?, Of::Mark(at) => (at.0, self.mark(at)?.rect) };
         let b = self.in_pane(page, &r)?;
         let (_, _, vw, vh) = self.window_on();
         if b.bottom() < px(0.) || b.top() > px(vh) { return None }
@@ -445,8 +451,9 @@ impl PdfView {
         // as the file has it: 2 points in, lines 1.2 apart
         w.field.update(cx, |f, _| (f.size, f.line_height, f.color, f.caret_color, f.hide_caret, f.metrics) = (w.size * k, w.size * k * 1.2, hsla(w.look.color), Some(hsla(w.look.color)), !live, Some((w.size * k * 0.9, w.size * k * 0.3))));
         Some(div().absolute().left(b.left()).top(b.top()).w(b.size.width).min_h(px((w.size * 1.2 + 4.) * k)).p(px(2. * k))
-            .when(w.at.is_some(), |d| d.bg(gpui::white())).border_1().border_color(if live { color::ring() } else { gpui::transparent_black() }).m(px(-1.))
-            .when(live, |d| d.occlude().cursor(CursorStyle::IBeam).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())).child(w.field.clone()).into_any_element())
+            .when(w.at.is_some(), |d| d.bg(gpui::white())).border_1().border_color(gpui::transparent_black()).m(px(-1.))
+            // the frame it has once it is put down (`paint_frame`)
+            .when(live, |d| d.child(div().absolute().top(px(-0.5)).left(px(-0.5)).right(px(-2.5)).bottom(px(-0.5)).border_1().border_color(blue())).occlude().cursor(CursorStyle::IBeam).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())).child(w.field.clone()).into_any_element())
     }
 
     /// The pointer over the pages, with a tool or over something picked.
@@ -537,7 +544,7 @@ impl PdfView {
     /// The box being drawn around annotations.
     pub(super) fn band(&self, n: usize) -> Option<(Rect, Option<Hsla>, Option<Hsla>)> {
         let Some(Act::Band { page, from, to, .. }) = &self.edit.act else { return None };
-        let blue: Hsla = rgb(0x0090ff).into();
+        let blue = blue();
         (*page == n).then(|| (edit::boxed(*from, *to), Some(blue.opacity(0.08)), Some(blue)))
     }
 
@@ -671,7 +678,7 @@ pub(super) fn paint_seen(what: &Seen, at: Point<Pixels>, k: f32, pictures: &[(su
                 Shape::Markup { kind, rects } => for r in rects {
                     let q = b(r);
                     // as the file's own (pdfcraft's `draw_markup`)
-                    let line = px((r.height() * 0.07).clamp(0.5, 3.) * k);
+                    let line = px(edit::line_width(r.height(), *kind == Markup::StrikeOut) * k);
                     let across = |up: f32| Bounds::new(point(q.left(), q.bottom() - q.size.height * up - line / 2.), size(q.size.width, line));
                     match kind {
                         Markup::Highlight => window.paint_quad(fill(q, c.opacity(0.45))),
@@ -709,10 +716,13 @@ pub(super) fn paint_seen(what: &Seen, at: Point<Pixels>, k: f32, pictures: &[(su
     }
 }
 
+/// What is picked, or typed in, is framed in it.
+fn blue() -> Hsla { rgb(0x0090ff).into() }
+/// The line runs along the very edge, as the handles do: no gap.
 pub(super) fn paint_frame(f: &Frame, at: Point<Pixels>, k: f32, window: &mut Window) {
     let p = |q: &Pt| at + point(px(q.0 * k), px(q.1 * k));
-    let blue: Hsla = rgb(0x0090ff).into();
-    for r in &f.boxes { window.paint_quad(outline(Bounds::from_corners(p(&(r.x0, r.y0)), p(&(r.x1, r.y1))).dilate(px(1.5)), blue, BorderStyle::Solid).border_widths(px(1.))) }
+    let blue = blue();
+    for r in &f.boxes { window.paint_quad(outline(Bounds::from_corners(p(&(r.x0, r.y0)), p(&(r.x1, r.y1))).dilate(px(0.5)), blue, BorderStyle::Solid).border_widths(px(1.))) }
     for d in &f.dots {
         let b = Bounds::centered_at(p(d), size(px(HANDLE), px(HANDLE)));
         window.paint_quad(quad(b, px(2.), gpui::white(), px(1.), blue, BorderStyle::Solid));

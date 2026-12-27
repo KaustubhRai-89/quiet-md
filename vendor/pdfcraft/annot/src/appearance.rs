@@ -975,9 +975,10 @@ fn finish_appearance(context: &AppearanceContext<'_>, mut drawing: AppearanceDra
     Some(form(context.rect, &out, drawing.resources))
 }
 
-/// The line width of an underline or strike-out over a quad `h` high.
-fn markup_line_width(h: f64) -> f64 {
-    (h * 0.07).clamp(0.5, 3.0)
+/// The line width of an underline or strike-out (`through`) over a quad `h` high.
+/// quiet: as Quiet's documents have them, a sixteenth and a tenth of the size (it was 0.07 for both).
+fn markup_line_width(h: f64, through: bool) -> f64 {
+    (h * if through { 0.1 } else { 0.0625 }).clamp(0.5, 4.0)
 }
 
 /// A squiggle's line width and amplitude over a quad `h` high: its peaks stand twice the
@@ -990,7 +991,7 @@ fn squiggle(h: f64) -> (f64, f64) {
 /// line's width, and for a squiggle, how far its peaks stand above a quad lower than they are.
 fn markup_overreach(subtype: &[u8], h: f64) -> f64 {
     match subtype {
-        b"Underline" | b"StrikeOut" => markup_line_width(h) / 2.0,
+        b"Underline" | b"StrikeOut" => markup_line_width(h, subtype == b"StrikeOut") / 2.0,
         b"Squiggly" => {
             let (lw, amp) = squiggle(h);
             lw / 2.0 + (amp * 2.0 - h).max(0.0)
@@ -1030,7 +1031,7 @@ fn draw_markup(context: &AppearanceContext<'_>, drawing: &mut AppearanceDrawing)
                 c.push_str(&format!("{} {} m {} {} l {} {} l {} {} l h f\n", n(p1.0), n(p1.1), n(p2.0), n(p2.1), n(p4.0), n(p4.1), n(p3.0), n(p3.1)));
             }
             b"Underline" | b"StrikeOut" => {
-                let lw = markup_line_width(h);
+                let lw = markup_line_width(h, subtype == b"StrikeOut");
                 let t = if subtype == b"Underline" { 0.08 } else { 0.42 };
                 let (a, b) = (at(p3, p1, t), at(p4, p2, t));
                 c.push_str(&format!("{}{} w\n{} {} m {} {} l S\n", rg_stroke(col), n(lw), n(a.0), n(a.1), n(b.0), n(b.1)));

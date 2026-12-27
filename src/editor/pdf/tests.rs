@@ -408,6 +408,54 @@ fn words_and_notes_are_written(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn words_selected_are_commented(cx: &mut TestAppContext) {
+    let (_d, p) = Dir::with(&book(&pages(2)));
+    let (_e, v, mut cx) = open(cx, &p, 1200.);
+    cx.update(|window, cx| window.focus(&v.read(cx).focus.clone(), cx));
+    let say = |cx: &mut VisualTestContext| { cx.simulate_keystrokes("cmd-a"); cx.update(|window, cx| v.update(cx, |v, cx| v.comment_selection(window, cx))); draw(cx) };
+    // put away without a word, nothing is marked and the words stay selected
+    say(&mut cx);
+    cx.simulate_keystrokes("escape");
+    draw(&mut cx);
+    assert!(on_disk(&p).is_empty());
+    cx.update(|_, cx| assert!(v.read(cx).edit.card.is_none() && v.read(cx).sel.is_some()));
+    say(&mut cx);
+    cx.simulate_input("look here");
+    cx.simulate_keystrokes("enter");
+    draw(&mut cx);
+    let m = on_disk(&p);
+    assert_eq!((m[0].kind.as_str(), m[0].text.as_deref(), m[0].author.is_some()), ("Highlight", Some("look here"), true));
+    assert_eq!(m.iter().filter(|m| m.text.is_some()).count(), 1);
+}
+
+#[gpui::test]
+fn a_line_is_taken_off_by_the_same_key(cx: &mut TestAppContext) {
+    let (_d, p) = Dir::with(&book(&pages(1)));
+    let (_e, v, mut cx) = open(cx, &p, 1200.);
+    cx.update(|window, cx| window.focus(&v.read(cx).focus.clone(), cx));
+    let kinds = |p: &Path| on_disk(p).iter().map(|m| m.kind.clone()).collect::<Vec<_>>();
+    cx.simulate_keystrokes("cmd-a cmd-u");
+    draw(&mut cx);
+    // nothing but the line: it isn't picked, the words aren't selected
+    cx.update(|_, cx| assert!(v.read(cx).edit.picked.is_none() && v.read(cx).sel.is_none()));
+    cx.simulate_keystrokes("cmd-a cmd-shift-x");
+    draw(&mut cx);
+    assert_eq!(kinds(&p), ["Underline", "StrikeOut"]);
+    cx.simulate_keystrokes("cmd-a cmd-u");
+    draw(&mut cx);
+    assert_eq!(kinds(&p), ["StrikeOut"]);
+    // of a few words in it: the rest keeps it
+    let all = on_disk(&p)[0].quads.clone();
+    let (a, b) = (spot(&v, &mut cx, 0, all[0].x0 + 1., (all[0].y0 + all[0].y1) / 2.), spot(&v, &mut cx, 0, (all[0].x0 + all[0].x1) / 2., (all[0].y0 + all[0].y1) / 2.));
+    drag(&mut cx, &[a, b]);
+    cx.simulate_keystrokes("cmd-shift-x");
+    draw(&mut cx);
+    let m = on_disk(&p);
+    assert_eq!((m.len(), m[0].quads.len()), (1, all.len()));
+    assert!(m[0].quads[0].x0 > all[0].x0 + 10.);
+}
+
+#[gpui::test]
 fn another_programs_changes_are_not_written_over(cx: &mut TestAppContext) {
     let (d, p) = Dir::with(&book(&pages(3)));
     let (_e, v, mut cx) = open(cx, &p, 1200.);

@@ -94,6 +94,7 @@ impl PdfView {
         let mut cards: Vec<(At, f32)> = self.threads().iter().filter_map(|m| Some(((m.page, m.index), y(m.page, &m.rect)?))).collect();
         match open {
             Some(Of::New(page, p)) => if let Some(y) = y(page, &Rect { x0: p.0, y0: p.1, x1: p.0, y1: p.1 }) { cards.push((NEW, y)); at_new = Some(NEW) },
+            Some(Of::Words(sel)) => if let Some(y) = self.first_words(&sel).and_then(|(n, r)| y(n, &r)) { cards.push((NEW, y)); at_new = Some(NEW) },
             // the first thing said about it
             Some(Of::Mark(at)) if !cards.iter().any(|c| c.0 == at) => if let Some(y) = self.mark(at).and_then(|m| y(at.0, &m.rect)) { cards.push((at, y)) },
             _ => {}
@@ -164,10 +165,12 @@ impl PdfView {
 
     fn note_card(&self, id: At, active: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let m = self.mark(id);
-        let mine = self.edit.card.as_ref().filter(|c| match c.of { Of::New(..) => id == NEW, Of::Mark(at) => at == id });
-        let quote = m.map_or_else(|| tr("便签", "Note").to_string(), |m| self.marked_words(m));
+        let mine = self.edit.card.as_ref().filter(|c| match c.of { Of::New(..) | Of::Words(_) => id == NEW, Of::Mark(at) => at == id });
+        let words = mine.and_then(|c| if let Of::Words(sel) = c.of { let t = self.cache.texts.get(&self.first_words(&sel)?.0)?; let n = self.first_words(&sel)?.0; t.text.get(sel.on(n, t.text.len())?).map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ")) } else { None });
+        let light = words.as_ref().map(|_| tools::hsla(super::edit::look(super::edit::Style::Light).0.color));
+        let quote = words.unwrap_or_else(|| m.map_or_else(|| tr("便签", "Note").to_string(), |m| self.marked_words(m)));
         let group = SharedString::from(format!("pdf-note-{}-{}", id.0, id.1));
-        let tint = m.and_then(|m| m.color).map_or_else(color::border, tools::hsla);
+        let tint = light.or(m.and_then(|m| m.color).map(tools::hsla)).unwrap_or_else(color::border);
         // the document's quote line (`Editor::quote_line`), its bar in the mark's own colour: which one it is about
         let head = div().h(px(TOOL_H)).flex().items_center().child(div().flex_1().flex().items_center().gap(px(6.)).min_w_0().h(px(18.)).text_size(px(12.)).text_color(color::muted_foreground())
             .child(div().flex_none().w(px(2.)).h(px(12.)).rounded(px(1.)).bg(tint))

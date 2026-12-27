@@ -457,7 +457,8 @@ impl Session {
                 if !finite(shape) { return Err(Error::Refused("nothing to add".into())) }
                 let p = on(*page)?;
                 let mut style = an::Style { color: rgb(look.color), opacity: look.opacity.clamp(0., 1.) as f64, width: look.width.clamp(0., 200.) as f64, fill: look.fill.map(rgb), ..Default::default() };
-                let by = if matches!(shape, Shape::Note(_)) { named(&with) } else { String::new() };
+                // whose words they are
+                let by = if matches!(shape, Shape::Note(_)) || matches!(shape, Shape::Markup { .. }) && !text.is_empty() { named(&with) } else { String::new() };
                 let shape = match shape {
                     Shape::Markup { kind, rects } => an::Shape::TextMarkup {
                         kind: match kind { Markup::Highlight => an::Markup::Highlight, Markup::Underline => an::Markup::Underline, Markup::StrikeOut => an::Markup::StrikeOut, Markup::Squiggly => an::Markup::Squiggly },

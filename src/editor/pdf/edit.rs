@@ -144,7 +144,8 @@ pub(super) struct Words { pub page: usize, pub rect: Rect, pub size: f32, pub lo
 pub(super) struct Card { pub of: Of, pub field: Entity<TextField>, _sub: Subscription, /// Its own words are being changed, not answered.
     pub again: bool }
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub(super) enum Of { New(usize, Pt), Mark(At) }
+pub(super) enum Of { New(usize, Pt), /// Words selected: highlighted once something is said about them.
+    Words(super::select::Sel), Mark(At) }
 
 struct Pen { page: usize, marker: bool, strokes: Vec<Vec<Pt>>, look: Look, _up: Task<()> }
 
@@ -594,27 +595,88 @@ impl PdfView {
     /// The words selected highlighted (or underlined…), in `color` or the one last used.
     pub(super) fn mark_selection(&mut self, kind: Markup, color: Option<Rgb>, cx: &mut Context<Self>) {
         let Some(sel) = self.sel.filter(|s| !s.is_empty()) else { return };
+        // there already: taken off, as in a document
+        if self.marked(kind, color) { self.unmark(sel, kind, cx) } else { self.mark_words(sel, kind, color, String::new(), cx) }
+        self.sel = None;
+        cx.notify();
+    }
+
+    /// The boxes of `sel` on each of its pages that has been read.
+    fn boxes_of(&self, sel: &super::select::Sel) -> Vec<(usize, Vec<Rect>)> {
+        let (a, b) = sel.ends();
+        (a.page..=b.page.min(self.sheets.all.len().saturating_sub(1))).filter_map(|n| { let t = self.cache.texts.get(&n)?; Some((n, t.rects(sel.on(n, t.text.len())?))) }).collect()
+    }
+    /// The marks of `kind` on page `n` a click would take off: of `color` if one is given (any line, but a highlight only of its own), and nothing said about them.
+    fn marks_of(&self, n: usize, kind: Markup, color: Option<Rgb>) -> Vec<&Mark> {
+        let name = match kind { Markup::Highlight => "Highlight", Markup::Underline => "Underline", Markup::StrikeOut => "StrikeOut", Markup::Squiggly => "Squiggly" };
+        let Some(all) = &self.edit.marks else { return vec![] };
+        all.iter().filter(|m| m.page == n && m.kind == name && !m.locked && m.text.as_ref().is_none_or(|t| t.trim().is_empty()) && !all.iter().any(|r| r.reply_to == Some((n, m.index))))
+            .filter(|m| color.is_none_or(|c| m.color.is_some_and(|d| c.iter().zip(d).all(|(a, b)| (a - b).abs() < 0.01)))).collect()
+    }
+    /// Every word selected has the line already (or the highlight, in that colour).
+    pub(super) fn marked(&self, kind: Markup, color: Option<Rgb>) -> bool {
+        let Some(sel) = self.sel.filter(|s| !s.is_empty()) else { return false };
+        let color = if kind == Markup::Highlight { Some(color.unwrap_or(look(Style::Light).0.color)) } else { None };
+        let on = self.boxes_of(&sel);
+        !on.is_empty() && on.iter().all(|(n, rects)| {
+            let quads: Vec<Rect> = self.marks_of(*n, kind, color).iter().flat_map(|m| m.quads.clone()).collect();
+            rects.iter().all(|r| quads.iter().filter(|q| level(q, r)).fold(vec![*r], |left, q| left.iter().flat_map(|l| cut(l, q)).collect()).is_empty())
+        })
+    }
+    /// `sel` without its lines: what is left of a mark stays.
+    fn unmark(&mut self, sel: super::select::Sel, kind: Markup, cx: &mut Context<Self>) {
+        let color = (kind == Markup::Highlight).then(|| look(Style::Light).0.color);
+        let (mut rest, mut gone) = (vec![], vec![]);
+        for (n, rects) in self.boxes_of(&sel) {
+            for m in self.marks_of(n, kind, color) {
+                let left: Vec<Rect> = m.quads.iter().flat_map(|q| rects.iter().filter(|r| level(q, r)).fold(vec![*q], |left, r| left.iter().flat_map(|l| cut(l, r)).collect())).collect();
+                if left == m.quads { continue }
+                gone.push((n, m.index));
+                if !left.is_empty() { rest.push(Edit::Add { page: n, shape: Shape::Markup { kind, rects: left }, look: Look { color: m.color.unwrap_or(INKS[0]), opacity: m.opacity, width: 1., ..Look::default() }, text: String::new() }) }
+            }
+        }
+        if gone.is_empty() { return }
+        // the ones taken off last: what is added comes after them, and moves none
+        rest.push(Edit::Remove(gone));
+        let e = if rest.len() == 1 { rest.remove(0) } else { Edit::Together(rest) };
+        self.ask(e, vec![], None, false, cx);
+    }
+
+    /// `sel` marked, `text` said about it (on its first page).
+    fn mark_words(&mut self, sel: super::select::Sel, kind: Markup, color: Option<Rgb>, mut text: String, cx: &mut Context<Self>) {
         let style = if kind == Markup::Highlight { Style::Light } else { Style::Under };
         let (mut l, size) = look(style);
         if let Some(c) = color { l.color = c; set_look(style, l, size) }
         l.width = 1.;
-        // a line drawn: picked, its colours over it (a highlight had them over the words)
-        let pick = kind != Markup::Highlight && self.edit.tool.is_none();
         let (a, b) = sel.ends();
         for n in a.page..=b.page.min(self.sheets.all.len().saturating_sub(1)) {
             let Some(t) = self.cache.texts.get(&n) else { continue };
             let Some(r) = sel.on(n, t.text.len()) else { continue };
             let rects = t.rects(r);
             if rects.is_empty() { continue }
-            let line = |up: f32| rects.iter().map(|r| { let (y, w) = (r.y1 - r.height() * up, (r.height() * 0.07).clamp(0.5, 3.) / 2.); Rect { y0: y - w, y1: y + w, ..*r } }).collect::<Vec<_>>();
+            let line = |up: f32| rects.iter().map(|r| { let (y, w) = (r.y1 - r.height() * up, line_width(r.height(), kind == Markup::StrikeOut) / 2.); Rect { y0: y - w, y1: y + w, ..*r } }).collect::<Vec<_>>();
             let all = rects[1..].iter().fold(rects[0], |a, r| a.union(r));
             let tint = match kind { Markup::Highlight => self.tinted(n, &rects, &all, l.color, false), Markup::Underline => self.tinted(n, &line(0.08), &all, l.color, true), Markup::StrikeOut => self.tinted(n, &line(0.42), &all, l.color, true), _ => None };
             let shape = Shape::Markup { kind, rects };
             let seen = match tint { Some(all) => all.into_iter().map(|p| (n, Seen::Sheet(p))).collect(), None => vec![(n, Seen::New(shape.clone(), l))] };
-            self.ask_seen(Edit::Add { page: n, shape, look: l, text: String::new() }, vec![], seen, pick, cx);
+            let text = std::mem::take(&mut text);
+            let by = if text.is_empty() { vec![] } else { crate::editor::comments::author().into_bytes() };
+            // not picked: what shows is the mark and nothing else
+            self.ask_seen(Edit::Add { page: n, shape, look: l, text }, by, seen, false, cx);
         }
-        self.sel = None;
-        cx.notify();
+    }
+
+    /// Something to be said about the words selected: the card, the words staying selected meanwhile.
+    pub(super) fn comment_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sel) = self.sel.filter(|s| !s.is_empty()) else { return };
+        self.close_card(cx);
+        self.edit.picked = None;
+        self.open_card(Of::Words(sel), window, cx);
+    }
+    /// Where the first of the words of `sel` is.
+    pub(super) fn first_words(&self, sel: &super::select::Sel) -> Option<(usize, Rect)> {
+        let (a, b) = sel.ends();
+        (a.page..=b.page).find_map(|n| { let t = self.cache.texts.get(&n)?; Some((n, *t.rects(sel.on(n, t.text.len())?).first()?)) })
     }
 
     fn add(&mut self, page: usize, shape: Shape, l: Look, text: String, with: Vec<u8>, seen: bool, cx: &mut Context<Self>) {
@@ -977,7 +1039,7 @@ impl PdfView {
     // ---- the card
 
     pub(super) fn open_card(&mut self, of: Of, window: &mut Window, cx: &mut Context<Self>) {
-        let empty = match of { Of::New(..) => true, Of::Mark(at) => self.mark(at).is_none_or(|m| m.text.is_none()) };
+        let empty = match of { Of::New(..) | Of::Words(_) => true, Of::Mark(at) => self.mark(at).is_none_or(|m| m.text.is_none()) };
         let field = cx.new(|cx| {
             let mut f = TextField::new(if empty { tr("写批注", "Add a comment") } else { crate::l10n::text("回复") }, cx);
             (f.wrap, f.shift_newline, f.max_len) = (true, true, Some(20_000));
@@ -1005,7 +1067,7 @@ impl PdfView {
     }
 
     pub(super) fn send_card(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let new = matches!(&self.edit.card, Some(c) if matches!(c.of, Of::New(..)));
+        let new = matches!(&self.edit.card, Some(c) if matches!(c.of, Of::New(..) | Of::Words(_)));
         self.put_card(cx);
         if new { self.edit.card = None; window.focus(&self.focus, cx) }
         cx.notify();
@@ -1021,6 +1083,7 @@ impl PdfView {
         c.field.update(cx, |f, cx| f.set_text("", cx));
         match of {
             Of::New(page, p) => { let seen = self.put_seen(page, p); self.ask(Edit::Add { page, shape: Shape::Note(p), look: Look { color: INKS[3], ..Look::default() }, text }, me(), Some((page, seen.unwrap_or(Seen::New(Shape::Note(p), Look { color: INKS[3], ..Look::default() })))), true, cx) }
+            Of::Words(sel) => { self.sel = None; self.mark_words(sel, Markup::Highlight, None, text, cx) }
             Of::Mark(at) => {
                 let bare = self.mark(at).is_none_or(|m| m.text.is_none());
                 self.ask(if bare || again { Edit::SetText { at, text } } else { Edit::Reply { at, text } }, if bare || !again { me() } else { vec![] }, None, false, cx)
@@ -1046,6 +1109,17 @@ impl PdfView {
         if let Some(at) = self.edit.picked { self.ask(Edit::Restyle { at, color, opacity: None, width, fill, size }, vec![], None, false, cx) }
         cx.notify();
     }
+}
+
+/// How thick the line of a mark over words `h` high is, in the file as well (pdfcraft's `markup_line_width`): as in
+/// Quiet's documents (`RichTextElement::paint_strikes`; an underline is 1 at 16).
+pub(super) fn line_width(h: f32, through: bool) -> f32 { (h * if through { 0.1 } else { 0.0625 }).clamp(0.5, 4.) }
+/// Two boxes on one line of words.
+fn level(a: &Rect, b: &Rect) -> bool { a.y1.min(b.y1) - a.y0.max(b.y0) > a.height().min(b.height()) / 2. }
+/// `r` without what of it is within `by` across; slivers don't count.
+fn cut(r: &Rect, by: &Rect) -> Vec<Rect> {
+    if by.x1 <= r.x0 || by.x0 >= r.x1 { return vec![*r] }
+    [Rect { x1: by.x0, ..*r }, Rect { x0: by.x1, ..*r }].into_iter().filter(|p| p.x1 - p.x0 > 1.).collect()
 }
 
 /// Whether a change may leave annotations at other places among their page's than they had.

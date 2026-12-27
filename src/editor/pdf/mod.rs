@@ -889,12 +889,16 @@ impl Render for PdfView {
             .on_action(cx.listener(|v, _: &k::Redo, _, cx| v.step_edit(false, cx)))
             .on_action(cx.listener(|v, _: &k::Copy, window, cx| if !v.copy_picked(clip::To::Clipboard, window, cx) { v.copy(cx) }))
             .on_action(cx.listener(|v, _: &k::Cut, window, cx| { v.copy_picked(clip::To::Cut, window, cx); }))
+            .on_action(cx.listener(|v, _: &k::AddComment, window, cx| if v.can_edit() { v.comment_selection(window, cx) }))
             .on_action(cx.listener(|v, _: &k::Paste, window, cx| { v.paste(None, window, cx); }))
             .on_action(cx.listener(|v, _: &k::Escape, window, cx| v.escape(window, cx)))
             // space, as a browser's page
             .on_key_down(cx.listener(move |v, ev: &KeyDownEvent, window, cx| {
                 let m = ev.keystroke.modifiers;
                 if m.secondary(cx) && !m.shift && !m.alt && v.focus.is_focused(window) && match ev.keystroke.key.as_str() { "x" => v.copy_picked(clip::To::Cut, window, cx), "d" => v.copy_picked(clip::To::Twice, window, cx), "v" => v.paste(None, window, cx), _ => false } { return cx.stop_propagation() }
+                // a document's own keys for its lines
+                let line = match (ev.keystroke.key.as_str(), m.shift) { ("u", false) => Some(quiet_pdf::edit::Markup::Underline), ("x", true) => Some(quiet_pdf::edit::Markup::StrikeOut), _ => None };
+                if let Some(k) = line && m.secondary(cx) && !m.alt && v.can_edit() && v.focus.is_focused(window) && v.sel.is_some() { v.mark_selection(k, None, cx); return cx.stop_propagation() }
                 if matches!(ev.keystroke.key.as_str(), "backspace" | "delete") && v.focus.is_focused(window) && (v.side_key(&ev.keystroke.key, cx) || v.remove_content(cx) || v.remove_field(cx) || v.remove_picked(cx)) { return cx.stop_propagation() }
                 if ev.keystroke.key == "enter" && v.content.on && v.focus.is_focused(window) { if let Some(c) = v.content.crop { v.alter(quiet_pdf::edit::Alter::Crop(c), vec![], cx) } else { v.type_content(None, window, cx) } return cx.stop_propagation() }
                 if !m.platform && !m.control && !m.alt && v.focus.is_focused(window) && v.field_key(&ev.keystroke.key, m.shift, window, cx) { return cx.stop_propagation() }

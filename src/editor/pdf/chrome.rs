@@ -60,7 +60,7 @@ impl PdfView {
             .when_some(self.back.map(|at| at.0 + 1), |b, n| b.child(ButtonGroupSeparator::new().my(px(6.)))
                 .child(Button::ghost("pdf-back").icon("arrow-undo").label(crate::localized_format!("回到第 {} 页", "Back to page {}", n))
                     .on_click(cx.listener(|v, _, _, cx| v.go_back(cx)))));
-        div().absolute().bottom(px(16.)).left_0().right_0().px(px(8.)).flex().flex_col().items_center().gap(px(6.)).children(look).child(bar).into_any_element()
+        div().absolute().bottom(px(8.)).left_0().right_0().px(px(8.)).flex().flex_col().items_center().gap(px(6.)).children(look).child(bar).into_any_element()
     }
 
     pub(super) fn zoom_list(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -83,28 +83,35 @@ impl PdfView {
 
     /// Over what is selected, once the button is up: the colours to highlight it with go here too.
     pub(super) fn selection_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.bar_hidden || self.find.is_some() || self.drag.is_some() || self.edit.tool.is_some() || self.menu.is_some() || self.moving != super::Moving::Still { return None }
+        if self.bar_hidden || self.find.is_some() || self.drag.is_some() || self.edit.tool.is_some() || self.edit.card.is_some() || self.menu.is_some() || self.moving != super::Moving::Still { return None }
         let (first, last) = self.selected_ends()?;
         let (vx, vy, vw, vh) = self.window_on();
         let h = crate::design::toolbar::TOOLBAR_H;
         let y = if first.1 - vy >= h + 2. * OFF { first.1 - vy - h - OFF } else { last.1 - vy + OFF };
         if y < 0. || y > vh - h - 72. { return None }
-        let half: f32 = if self.can_edit() { 230. } else { 90. };
+        let half: f32 = if self.can_edit() { 160. } else { 90. };
         let x = ((first.0 + last.0) / 2. - vx).clamp(half.min(vw / 2.), (vw - half).max(vw / 2.));
         let short = self.short_selection().is_some();
         let last = super::edit::look(super::edit::Style::Light).0.color;
-        let mark = |id: &'static str, icon: &'static str, tip: &str, k: Markup| Button::ghost(id).icon(icon).tip_label(tip.to_string(), TipSide::Above).on_click(cx.listener(move |v, _, _, cx| v.mark_selection(k, None, cx)));
+        let mark = |id: &'static str, icon: &'static str, tip: &str, keys: &str, k: Markup| Button::ghost(id).icon(icon).selected(self.marked(k, None)).tip_label(crate::design::tooltip::doc_tip(tip, Some(keys), None), TipSide::Above).on_click(cx.listener(move |v, _, _, cx| v.mark_selection(k, None, cx)));
+        let spots = self.spots.clone();
         let bar = Toolbar::new("pdf-selected").occlude().cursor(CursorStyle::Arrow).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .when(self.can_edit(), |b| b
-                // a colour is a highlight: one click
-                .children(super::edit::LIGHTS.into_iter().enumerate().map(|(i, c)| div().h(px(32.)).px(px(3.)).flex().items_center().child(
-                    crate::design::Swatch::new(("pdf-sel-light", i), Rgba { r: c[0], g: c[1], b: c[2], a: 1. }.into()).sized(20.).selected(c == last).cursor_pointer().tip_label(tr("高亮", "Highlight").into(), TipSide::Above)
-                        .on_click(cx.listener(move |v, _, _, cx| v.mark_selection(Markup::Highlight, Some(c), cx))))))
-                .child(mark("pdf-sel-under", "underline", tr("下划线", "Underline"), Markup::Underline))
-                .child(mark("pdf-sel-strike", "strikethrough", tr("删除线", "Strikethrough"), Markup::StrikeOut))
+                // a click highlights, in the colour used last; the arrow has the others
+                .child(div().flex().items_center()
+                    .child(Button::ghost("pdf-sel-light").icon("pdf-highlight").tip_label(tr("高亮", "Highlight").into(), TipSide::Above)
+                        .child(div().absolute().bottom(px(4.)).left(px(8.)).w(px(16.)).h(px(3.)).rounded_full().bg(super::tools::hsla(last)))
+                        .on_click(cx.listener(|v, _, _, cx| v.mark_selection(Markup::Highlight, None, cx))))
+                    .child(Button::ghost("pdf-sel-lights").w(px(20.)).px(px(0.)).selected(self.edit.menu == Some(super::tools::Menu::Lights)).has_popup().tip_label(tr("高亮颜色", "Highlight colour").into(), TipSide::Above)
+                        .child(crate::design::icon("chevron-down", 14., crate::design::color::muted_foreground()))
+                        .child(canvas(move |b, _, _| { spots.borrow_mut().insert(super::tools::Menu::Lights, b); }, |_, _, _, _| {}).absolute().inset_0())
+                        .on_click(cx.listener(|v, _, _, cx| { v.edit.menu = if v.edit.menu.is_some() { None } else { Some(super::tools::Menu::Lights) }; cx.notify() }))))
+                .child(mark("pdf-sel-strike", "strikethrough", tr("删除线", "Strikethrough"), "⌘ + Shift + X", Markup::StrikeOut))
+                .child(mark("pdf-sel-under", "underline", tr("下划线", "Underline"), "⌘ + U", Markup::Underline))
                 .child(ButtonGroupSeparator::new().my(px(6.))))
             .child(Button::ghost("pdf-sel-copy").icon("copy").tip_label(crate::design::tooltip::doc_tip(text("复制"), Some("⌘ + C"), None), TipSide::Above).on_click(cx.listener(|v, _, _, cx| v.copy(cx))))
-            .when(short, |b| b.child(Button::ghost("pdf-sel-find").icon("search").label(text("查找")).on_click(cx.listener(|v, _, window, cx| v.open_find(window, cx)))));
+            .when(short, |b| b.child(Button::ghost("pdf-sel-find").icon("search").label(text("查找")).on_click(cx.listener(|v, _, window, cx| v.open_find(window, cx)))))
+            .when(self.can_edit(), |b| b.child(Button::ghost("pdf-sel-comment").editor_icon("comment").tip_label(crate::design::tooltip::doc_tip(text("评论"), Some("⌘ + Option + M"), None), TipSide::Above).on_click(cx.listener(|v, _, window, cx| v.comment_selection(window, cx)))));
         Some(div().absolute().top(px(y)).left(px(x - 300.)).w(px(600.)).flex().justify_center().child(bar).into_any_element())
     }
 
