@@ -4107,6 +4107,17 @@ impl Store {
 
     /// `create_markdown` into folder `parent`, like `create_from_in`.
     pub fn create_markdown_in(&mut self, doc: &Document, front: &str, parent: Option<&str>) -> Result<String> {
+        self.create_markdown_with(doc, front, parent, None)
+    }
+
+    /// Import the source as read (after any SiYuan conversion). With no
+    /// attachment paths to localise, retain even spacing the model can't express.
+    pub fn import_markdown_in(&mut self, doc: &Document, source: &str, parent: Option<&str>) -> Result<String> {
+        let front = crate::markdown::front_matter(source.trim_start_matches('\u{feff}')).0;
+        self.create_markdown_with(doc, front, parent, doc.asset_sources().is_empty().then_some(source))
+    }
+
+    fn create_markdown_with(&mut self, doc: &Document, front: &str, parent: Option<&str>, source: Option<&str>) -> Result<String> {
         let id = uuid::Uuid::new_v4().to_string();
         let lock = self.begin_write()?;
         self.validate_folder(None, parent)?;
@@ -4120,11 +4131,15 @@ impl Store {
             self.index.insert(id.clone(), Meta { created: t, modified: t, rel, ..Default::default() });
             derive_tree(&mut self.index);
         }
-        // Its pictures relative to its folder, as a save writes them: the library can move.
-        let file = self.path(&id);
-        // The page's own 属性 when it has some; else the front matter it was given.
-        let front = match doc.props.as_deref().filter(|y| !crate::props::is_empty(y)) { Some(yaml) => crate::markdown::framed_front(yaml, front), None => front.to_string() };
-        let text = format!("{front}{}", crate::markdown::write_file_with(doc, "", &crate::markdown::Options { library_dir: Some(&self.top_dir), dir: file.parent(), tables: Some(crate::table::block_markdown), ..Default::default() }).text);
+        let rendered;
+        let text = if let Some(source) = source { source } else {
+            // Its pictures relative to its folder, as a save writes them: the library can move.
+            let file = self.path(&id);
+            // The page's own 属性 when it has some; else the front matter it was given.
+            let front = match doc.props.as_deref().filter(|y| !crate::props::is_empty(y)) { Some(yaml) => crate::markdown::framed_front(yaml, front), None => front.to_string() };
+            rendered = format!("{front}{}", crate::markdown::write_file_with(doc, "", &crate::markdown::Options { library_dir: Some(&self.top_dir), dir: file.parent(), tables: Some(crate::table::block_markdown), ..Default::default() }).text);
+            &rendered
+        };
         if let Err(e) = self.write_file(&self.path(&id), text.as_bytes()).and_then(|_| self.save_index()) { self.index.remove(&id); return Err(e); }
         self.record_file_change(&id, None);
         drop(lock);

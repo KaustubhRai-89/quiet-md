@@ -1710,7 +1710,34 @@ fn preserve(original: &str, pieces: &[Piece], opts: &Options, strict: bool, leas
         // (a file that did not end in a line break still does not)
         if !norm.ends_with('\n') && norm.trim_end().ends_with(lost[lost.len() - 1]) { out.pop(); }
     }
-    if crlf { out.replace('\n', "\r\n") } else { out }
+    if !crlf { return out }
+    if body.len() - norm.len() == norm.bytes().filter(|b| *b == b'\n').count() {
+        return out.replace('\n', "\r\n");
+    }
+    mixed_endings(body, &out)
+}
+
+// Keep each original line ending in files edited across platforms (#846).
+// A replacement takes the ending of the line it replaces. Additional lines
+// follow their neighbour without shifting the endings of the untouched tail.
+fn mixed_endings(body: &str, out: &str) -> String {
+    let old: Vec<_> = body.split_inclusive('\n').collect();
+    let matched = match_pieces(&body.lines().collect::<Vec<_>>(), &out.lines().collect::<Vec<_>>());
+    let mut result = String::with_capacity(out.len());
+    let mut cursor = 0;
+    let mut crlf = old.first().is_some_and(|l| l.ends_with("\r\n"));
+    let mut anchors = matched.iter().flatten().copied().peekable();
+    for (line, index) in out.split_inclusive('\n').zip(&matched) {
+        let Some(text) = line.strip_suffix('\n') else { result.push_str(line); break };
+        if let Some(i) = index { cursor = *i; anchors.next(); }
+        if let Some(source) = old.get(cursor).filter(|s| s.ends_with('\n') && anchors.peek().is_none_or(|i| cursor < *i)) {
+            crlf = source.ends_with("\r\n");
+        }
+        result.push_str(text);
+        result.push_str(if crlf { "\r\n" } else { "\n" });
+        cursor += 1;
+    }
+    result
 }
 
 /// `preserve` of a body (no front matter, `\n` line breaks): the file's, or
@@ -3205,6 +3232,17 @@ mod tests {
 
     /// An `<img>` line is a picture like `![](…)`: relative paths resolve
     /// beside the file, and saving keeps the tag as written.
+    #[test]
+    fn editing_mixed_endings_keeps_the_other_lines_byte_for_byte() {
+        for original in ["one\r\ntwo\n\r\nthree\nfour", "one\ntwo\r\n\nthree\r\nfour\n"] {
+            assert_eq!(preserved(original, |_| {}), original);
+            let edited = preserved(original, |d| d.blocks[1] = Block::text("修改"));
+            assert_eq!(edited, original.replace("two", "修改"));
+        }
+        assert_eq!(mixed_endings("one\r\ntwo\nthree\r\n", "one\nnew\ntwo\nthree\n"), "one\r\nnew\r\ntwo\nthree\r\n");
+        assert_eq!(mixed_endings("one\r\ntwo\nthree\r\n", "two\nthree\n"), "two\nthree\r\n");
+    }
+
     #[test]
     fn html_images() {
         let src = "a\n\n<img src=\"img/a%20b.png\" width=\"240\">\n\n<img src=\"https://file.oss/image.png\" alt=\"\" width=\"auto\" height=\"auto\" >\n";
