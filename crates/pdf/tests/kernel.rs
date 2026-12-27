@@ -379,12 +379,14 @@ fn worker_process() {
     assert_eq!(c.render(&RenderRequest::page(0, 1.), None).err(), Some(Error::OutOfMemory));
     assert!(blue(px(&c.render(&RenderRequest::page(1, 1.), None).unwrap(), 10, 10)));
 
-    // Past the deadline the worker is killed; the next call works.
-    let c = Client::open(worker(), many_ops(2_000_000), None, Limits { max_ops: u64::MAX, max_ink: f64::MAX, time: Duration::from_secs(600), ..Limits::default() }, lim(1 << 30, Duration::from_millis(300))).unwrap();
+    // Past the deadline the worker is killed; the next call works (another page's: this one's own words take as long).
+    let slow = file(&doc(&[(b"0.1 w ".iter().chain(b"10 10 m 500 800 l S ".repeat(2_000_000).iter()).copied().collect::<Vec<u8>>().as_slice(), A4), (b"", A4)], "", vec![], ""), false);
+    let c = Client::open(worker(), slow, None, Limits { max_ops: u64::MAX, max_ink: f64::MAX, time: Duration::from_secs(600), ..Limits::default() }, lim(1 << 30, Duration::from_millis(300))).unwrap();
     let t = Instant::now();
     assert_eq!(c.render(&RenderRequest::page(0, 1.), None).err(), Some(Error::TimedOut));
     assert!(t.elapsed() < Duration::from_secs(3));
-    assert!(c.text(0).is_ok());
+    let next = c.text(1);
+    assert!(next.is_ok(), "{:?}", next.err());
 
     // Cancelling reaches the call running in the worker, which stays up.
     let c = std::sync::Arc::new(Client::open(worker(), many_ops(2_000_000), None, Limits { max_ops: u64::MAX, max_ink: f64::MAX, time: Duration::from_secs(600), ..Limits::default() }, WorkerLimits::default()).unwrap());

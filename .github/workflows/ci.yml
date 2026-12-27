@@ -64,8 +64,9 @@ jobs:
     # Exercise AppKit and Metal on macOS; Windows checks run separately.
     runs-on: macos-15
     # Packaging is two fat-LTO `dist` builds (Apple Silicon, then Intel), close to an hour each since
-    # 2026-12-06 (the codebase grew); with the tests that is about 2.5 hours, and 90 / 120 cut it off.
-    timeout-minutes: 180
+    # 2026-12-06 (the codebase grew), up to an hour and a half on a slow runner (2026-12-27: 180 cut
+    # the Intel one off, so no packages, no self-test and no nightly performance run).
+    timeout-minutes: 330
     env:
       MACOSX_DEPLOYMENT_TARGET: "13.0"
     steps:
