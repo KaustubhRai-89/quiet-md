@@ -39,6 +39,9 @@ pub struct Options<'a> {
     /// there): its pictures and files are written relative to it, as `base`'s
     /// are, and the original's relative sources read from it (`resolve_present`).
     pub dir: Option<&'a Path>,
+    /// When Quiet moved the page, old relative paths must be rebased even
+    /// if the reader could recover the same asset at the new depth.
+    pub relocating: bool,
     /// Writing the file itself (not a copy to paste): what a reader would
     /// lose stays (`BLANK` for an empty paragraph, `hold_end`).
     pub file: bool,
@@ -1675,7 +1678,7 @@ fn grouped_lines(body: &str, opts: &Options) -> Option<String> {
 /// relative to the file's folder).
 pub fn write_file_with(doc: &Document, front: &str, opts: &Options) -> Export {
     let refs = opts.original.filter(|o| o.contains("]:")).map(|o| crate::paste::link_defs(&o.lines().collect::<Vec<_>>())).filter(|d| !d.is_empty());
-    let opts = Options { in_place: true, file: true, library_dir: opts.library_dir, base: opts.base, name: opts.name, copied: opts.copied, original: opts.original, wiki: opts.wiki, dir: opts.dir, mentions: opts.mentions, attach: opts.attach, refs: refs.as_ref(), tables: opts.tables, ..Default::default() };
+    let opts = Options { in_place: true, file: true, relocating: opts.relocating, library_dir: opts.library_dir, base: opts.base, name: opts.name, copied: opts.copied, original: opts.original, wiki: opts.wiki, dir: opts.dir, mentions: opts.mentions, attach: opts.attach, refs: refs.as_ref(), tables: opts.tables, ..Default::default() };
     let mut w = Writer { opts: &opts, files: vec![], generated: vec![], missing: 0, nest: None };
     let _bare = BareHtml::set(opts.original.is_none());
     let mut pieces = w.pieces(&doc.blocks);
@@ -1776,7 +1779,7 @@ fn preserve_body(norm: &str, pieces: &[Piece], opts: &Options, strict: bool, lea
     // those stay written as they are.
     let absolute: Vec<bool> = blocks.iter().map(|b| opts.dir.is_some() && stale(b, opts, true)).collect();
     if let Some(dir) = opts.base { resolve_images(&mut blocks, dir); }
-    if let Some(dir) = opts.dir { resolve_page_images(&mut blocks, dir, opts.library_dir); }
+    if let Some(dir) = opts.dir { resolve_page_images(&mut blocks, dir, opts.library_dir.filter(|_| !opts.relocating)); }
     if let Some((dir, vault)) = opts.wiki { wiki_images(&mut blocks, dir, vault); }
     // The file's blocks as written now, each with the lines it came from.
     let mut old: Vec<(String, (usize, usize), bool)> = vec![];
@@ -2063,7 +2066,7 @@ fn reads_as(body: &str, canonical: &str, opts: &Options) -> bool {
     let read = || file_blocks(body).0;
     let mut blocks = match opts.refs { Some(r) => crate::paste::with_refs(r, read), None => read() };
     if let Some(dir) = opts.base { resolve_images(&mut blocks, dir); }
-    if let Some(dir) = opts.dir { resolve_page_images(&mut blocks, dir, opts.library_dir); }
+    if let Some(dir) = opts.dir { resolve_page_images(&mut blocks, dir, opts.library_dir.filter(|_| !opts.relocating)); }
     if let Some((dir, vault)) = opts.wiki { wiki_images(&mut blocks, dir, vault); }
     let mut w = Writer { opts, files: vec![], generated: vec![], missing: 0, nest: None };
     let mut pieces = w.pieces(&blocks);

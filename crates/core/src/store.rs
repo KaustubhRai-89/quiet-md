@@ -2517,7 +2517,7 @@ impl Store {
         let (doc, disk, top, file, slot, id) = (doc.clone(), disk.to_string(), self.top_dir.clone(), self.path(id), self.reads_as.clone(), id.to_string());
         Some(move || {
             let mention = |to: &str| mentions.get(to).cloned();
-            let (text, files) = markdown_text(&doc, Some(&disk), &MdWrite { top: &top, file: &file, base: None, name: None, copied: copied.as_ref(), mentions: Some(&mention) });
+            let (text, files) = markdown_text(&doc, Some(&disk), &MdWrite { relocating: false, top: &top, file: &file, base: None, name: None, copied: copied.as_ref(), mentions: Some(&mention) });
             // (pictures to copy beside it: the window's save does that)
             if !files.is_empty() { return }
             let r = ReadsAs { disk: text_hash(&disk), text: std::sync::Arc::new(text), links, mentions, copied };
@@ -2648,6 +2648,7 @@ impl MarkdownMeta {
 /// `SaveJob` on another thread): its file, the folder of a 本机文件 and its name, the copies
 /// already made beside it, and where the pages it mentions are.
 pub(super) struct MdWrite<'a> {
+    pub relocating: bool,
     pub top: &'a Path,
     pub file: &'a Path,
     pub base: Option<&'a Path>,
@@ -2668,7 +2669,7 @@ pub(super) fn markdown_text(doc: &Document, disk: Option<&str>, w: &MdWrite) -> 
     // A file in an Obsidian vault (in this library) puts new attachments where the vault does (#513).
     let attach = dir.and_then(|d| d.ancestors().find(|v| v.starts_with(w.top) && v.join(".obsidian").fs_is_dir())).map(crate::markdown::Attach::of);
     let out = crate::markdown::write_file_with(doc, &front, &crate::markdown::Options {
-        library_dir: Some(w.top), base: w.base, name: w.name, copied: w.copied, original: disk,
+        library_dir: Some(w.top), relocating: w.relocating, base: w.base, name: w.name, copied: w.copied, original: disk,
         wiki: wiki.as_ref().map(|(d, v)| (d.as_path(), Some(v.as_path()))), dir, mentions: w.mentions, attach: attach.as_ref(), tables: Some(crate::table::block_markdown), ..Default::default()
     });
     let bom = if disk.is_some_and(|d| d.starts_with('\u{feff}')) { "\u{feff}" } else { "" };
@@ -2683,6 +2684,10 @@ impl Store {
     /// `serialize_doc`, and the library files a 本机文件 needs copied beside
     /// it: (source, path relative to its folder).
     fn serialize_with_copies(&self, id: &str, doc: &Document, disk: Option<&str>) -> (String, Vec<(PathBuf, String)>) {
+        self.serialize_at(id, doc, disk, false)
+    }
+
+    fn serialize_at(&self, id: &str, doc: &Document, disk: Option<&str>, relocating: bool) -> (String, Vec<(PathBuf, String)>) {
         if self.kind(id) == DocKind::Board { return (crate::whiteboard::write_file(doc), vec![]); }
         if self.kind(id) == DocKind::Table { return (String::new(), vec![]); }
         if !self.is_markdown(id) {
@@ -2706,7 +2711,7 @@ impl Store {
             .map(|m| format!("{}{}", crate::paths::relative(&from, &m.rel), if m.folder.is_some() { "/" } else { "" }));
         let mentions: Option<&dyn Fn(&str) -> Option<String>> = (base.is_none() && !self.flat).then_some(&mention);
         let file = self.path(id);
-        markdown_text(doc, disk, &MdWrite { top: &self.top_dir, file: &file, base: base.as_deref(), name: name.as_deref(), copied: copied.get(id), mentions })
+        markdown_text(doc, disk, &MdWrite { relocating, top: &self.top_dir, file: &file, base: base.as_deref(), name: name.as_deref(), copied: copied.get(id), mentions })
     }
     /// Take the library's write lock and adopt what other copies wrote since
     /// this one last looked. Every change is written through, so memory holds
@@ -3124,7 +3129,7 @@ impl Store {
             });
             let mentioned = !markdown && doc.doc_links().iter().any(|l| self.index.get(&l.target).is_some_and(|t| crate::paths::relative(&was, was_at.get(&l.target).unwrap_or(&t.rel)) != crate::paths::relative(&dir, &t.rel)));
             if !relinked && !resourced && !mentioned { continue; }
-            let out = self.serialize_doc(&k, &doc, markdown.then_some(text.as_str()));
+            let out = self.serialize_at(&k, &doc, markdown.then_some(text.as_str()), was != dir).0;
             if out == text { continue; }
             self.keep_version(&k, &text, true, false);
             kept = true;
@@ -11853,7 +11858,7 @@ mod tests {
         vfs::create_dir_all(&dir).unwrap();
         let assets = lib.0.join(".assets");
         vfs::create_dir_all(assets.join("charts")).unwrap();
-        let image = assets.join("charts/plot.png");
+        let image = assets.join("charts").join("plot.png");
         vfs::write(&image, b"plot").unwrap();
         let file = dir.join("Report.md");
         let source = "![](../.assets/charts/plot.png)\n";
@@ -11862,7 +11867,7 @@ mod tests {
         let page = store.load_for_edit(&id, false).unwrap();
         assert_eq!(page.asset_sources(), [image.to_string_lossy()]);
         assert_eq!(store.serialize_doc(&id, &page, Some(source)), source);
-        let near = lib.0.join("Projects/.assets/charts/plot.png");
+        let near = lib.0.join("Projects").join(".assets").join("charts").join("plot.png");
         vfs::create_dir_all(near.parent().unwrap()).unwrap();
         vfs::write(&near, b"near").unwrap();
         let preview = store.finish_preview(&id, store.preview_load(&id).unwrap().run().unwrap()).unwrap();
