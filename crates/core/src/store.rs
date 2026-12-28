@@ -2439,7 +2439,7 @@ impl Store {
         // 评论, kept beside it (comments.md 3).
         self.read_comments(id, &mut doc);
         // A library file's `![](pics/a.png)` is beside it, as anywhere else.
-        if self.base(id).is_none() && let Some(dir) = self.path(id).parent() { crate::markdown::resolve_present(&mut doc.blocks, dir); }
+        if self.base(id).is_none() && let Some(dir) = self.path(id).parent() { crate::markdown::resolve_page_images(&mut doc.blocks, dir, Some(&self.top_dir)); }
         // Obsidian's `![[picture.png]]` shows as the picture; the file keeps saying `![[…]]`.
         if text.contains("![[") && let Some((dir, vault)) = self.wiki_dirs(id) { crate::markdown::wiki_images(&mut doc.blocks, &dir, Some(&vault)); }
         // …and `![[page]]` as the page, editable in place (#831).
@@ -2572,6 +2572,7 @@ impl Store {
         let here = |src: &str| -> Option<(PathBuf, bool)> {
             if src.is_empty() || src.contains("://") || src.starts_with("data:") { return None }
             if !crate::paths::is_absolute_anywhere(src) {
+                if assets_only && crate::library_paths::page_asset_suffix(src).is_some() { return None }
                 // As `image_path_in` has read them: a folder in it, no scheme.
                 if !(src.contains(['/', '\\']) && !src.contains(':')) { return None }
                 let at: Vec<PathBuf> = tops().iter().map(|t| crate::paths::resolve(src, t)).collect();
@@ -11841,6 +11842,32 @@ mod tests {
         crate::vfs::write(s.trash_path(&id), b"not even xml").unwrap();
         // Read, it would not parse either: what shows comes from the index.
         assert_eq!(s.list_trash()[0].id, id);
+    }
+
+    #[test]
+    fn regression_asset_depth_after_moving_markdown() {
+        use crate::vfs;
+        let lib = Lib::new("asset-depth");
+        let mut store = lib.open();
+        let dir = lib.0.join("Projects/Archive");
+        vfs::create_dir_all(&dir).unwrap();
+        let assets = lib.0.join(".assets");
+        vfs::create_dir_all(assets.join("charts")).unwrap();
+        let image = assets.join("charts/plot.png");
+        vfs::write(&image, b"plot").unwrap();
+        let file = dir.join("Report.md");
+        let source = "![](../.assets/charts/plot.png)\n";
+        vfs::write(&file, source).unwrap();
+        let id = store.list().into_iter().find(|e| e.meta.rel == "Projects/Archive/Report.md").unwrap().id;
+        let page = store.load_for_edit(&id, false).unwrap();
+        assert_eq!(page.asset_sources(), [image.to_string_lossy()]);
+        assert_eq!(store.serialize_doc(&id, &page, Some(source)), source);
+        let near = lib.0.join("Projects/.assets/charts/plot.png");
+        vfs::create_dir_all(near.parent().unwrap()).unwrap();
+        vfs::write(&near, b"near").unwrap();
+        let preview = store.finish_preview(&id, store.preview_load(&id).unwrap().run().unwrap()).unwrap();
+        assert_eq!(preview.asset_sources(), [near.to_string_lossy()]);
+        assert_eq!(vfs::read_to_string(file).unwrap(), source);
     }
 
     /// v0.1.14's `image_path_in` (before docs/FORMAT.md's rule, without its
