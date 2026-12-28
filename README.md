@@ -80,7 +80,7 @@ The sidebar groups your top-level folders, and the sort button at its top orders
 
 ### Bring your notes
 
-On the desktop Quiet opens Markdown, PDFs, and code and text files (over 200 file extensions) right where they are: choose **Open With › Quiet** in Finder, **Open with › Quiet** in File Explorer, or Quiet in your Linux file manager. PDFs are read, annotated, filled in and edited; code is highlighted, edited and saved in its own encoding. Quiet never makes itself the default: on macOS, choose **Get Info › Open with › Quiet › Change All** if you want it to be.
+On the desktop Quiet opens Markdown, PDFs, HTML pages (to read), Excalidraw boards, and code and text files (over 200 file extensions) right where they are: choose **Open With › Quiet** in Finder, **Open with › Quiet** in File Explorer, or Quiet in your Linux file manager. PDFs are read, annotated, filled in and edited; code is highlighted, edited and saved in its own encoding. Quiet never makes itself the default: on macOS, choose **Get Info › Open with › Quiet › Change All** if you want it to be.
 
 Import from Another App… (in the File menu) finds your Obsidian, Logseq, iA Writer and Typora libraries and SiYuan workspaces on this computer and copies them in, leaving the originals alone. Obsidian `[[wikilinks]]` keep working: click one to open the note it points to. Later, drag Markdown files and folders onto a folder's page or straight into a sidebar folder. Notes go out again as Markdown or PDF, or straight to the printer.
 
@@ -103,7 +103,7 @@ The `quiet` command line tool lets an AI agent (Claude Code, Codex and others) r
 ## Roadmap
 
 - [x] Rich documents: headings, lists, callouts, tables, columns, code, math, images and files
-- [x] Markdown, PDF, code and text files, opened and edited in place
+- [x] Markdown, PDF, Excalidraw, code and text files, opened and edited in place; HTML pages, to read
 - [x] Boards: hand-drawn diagrams and sketches, inside notes or on their own
 - [x] Open any folder in place, side by side in the sidebar
 - [x] Import from Obsidian, Logseq, SiYuan (its databases as data tables), Typora, iA Writer and any Markdown folder

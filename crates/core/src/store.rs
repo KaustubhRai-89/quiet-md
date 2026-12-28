@@ -187,12 +187,13 @@ impl Meta {
     /// An `.html` page (#438): read, never written (`html_page`).
     pub fn html(&self) -> bool { self.kind.is_doc() && !self.markdown && crate::html_page::is_html_name(self.file_name()) }
     /// An Obsidian `.base` (#498): a folder's pages as a table, the file read, never written (`table::obsidian_base`).
-    pub fn obsidian_base(&self) -> bool { self.kind.is_doc() && !self.markdown && crate::table::obsidian_base::is_base_name(self.file_name()) }
+    /// Opened from outside it has no folder here: its text, as code.
+    pub fn obsidian_base(&self) -> bool { !self.local() && self.kind.is_doc() && !self.markdown && crate::table::obsidian_base::is_base_name(self.file_name()) }
     /// A `.pdf` (#715): its pages shown, the file never written or read as text.
     pub fn pdf(&self) -> bool { self.kind.is_doc() && !self.markdown && is_pdf_name(self.file_name()) }
     /// A code or text file (T68): its page a code editor over the pane, which writes the file itself
-    /// (`text_file`); titled by its whole name. A 本机文件 that is neither Markdown nor a PDF is one whatever its name.
-    pub fn code(&self) -> bool { self.kind.is_doc() && !self.markdown && self.folder.is_none() && (self.local() && !self.pdf() || is_code_name(self.file_name())) }
+    /// (`text_file`); titled by its whole name. A 本机文件 that is not Markdown, a PDF or an `.html` is one whatever its name.
+    pub fn code(&self) -> bool { self.kind.is_doc() && !self.markdown && self.folder.is_none() && (self.local() && !self.only_read() || is_code_name(self.file_name())) }
     /// A page standing for a file never read as a document: a PDF, code.
     pub fn raw(&self) -> bool { self.pdf() || self.code() }
     /// Only ever in 阅读模式: an `.html`, a `.pdf`.
@@ -211,6 +212,15 @@ fn table_file(p: &Path) -> bool { p.file_name().and_then(|n| n.to_str()).and_the
 
 /// A PDF or code, by its name: listed and opened without being read (`Meta::raw`).
 fn raw_file(p: &Path) -> bool { p.file_name().and_then(|n| n.to_str()).is_some_and(|n| is_pdf_name(n) || is_code_name(n)) }
+
+/// A page's text. An `.html` made elsewhere may be in another encoding (GBK …): read, never written.
+fn read_text(p: &Path) -> std::io::Result<String> {
+    let r = crate::vfs::read_to_string(p);
+    #[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
+    if r.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::InvalidData) && p.file_name().and_then(|n| n.to_str()).is_some_and(crate::html_page::is_html_name)
+        && let Some(t) = crate::text_file::text_of(&crate::vfs::read(p)?) { return Ok(t) }
+    r
+}
 
 fn catalogue_closed_default() -> bool { true }
 
@@ -2682,7 +2692,18 @@ impl Store {
     /// `serialize_doc`, and the library files a 本机文件 needs copied beside
     /// it: (source, path relative to its folder).
     fn serialize_with_copies(&self, id: &str, doc: &Document, disk: Option<&str>) -> (String, Vec<(PathBuf, String)>) {
-        if self.kind(id) == DocKind::Board { return (crate::whiteboard::write_file(doc), vec![]); }
+        if self.kind(id) == DocKind::Board {
+            // A 本机文件's pictures go inside it: a path into this library means nothing where it is.
+            // One the file has already goes back as it has it; a new one is in this library's `.assets` or the active one's.
+            let inside = self.base(id).and_then(|_| crate::whiteboard::board_of(doc)).map(|b| {
+                let mut b = b.clone();
+                if b.files.values().any(|f| f.data_url.is_none()) && let Some(was) = disk.and_then(|d| crate::whiteboard::Board::from_file(d).ok()) {
+                    for (k, f) in &mut b.files { if f.data_url.is_none() && let Some(u) = was.files.get(k).and_then(|w| w.data_url.clone()) { (f.data_url, f.path) = (Some(u), None); } }
+                }
+                b.with_inline_files(&self.top_dir, false).file_json_in(&Self::active_dir())
+            });
+            return (inside.unwrap_or_else(|| crate::whiteboard::write_file(doc)), vec![]);
+        }
         if self.kind(id) == DocKind::Table { return (String::new(), vec![]); }
         if !self.is_markdown(id) {
             let mut portable = self.portable_sources(id, doc);
@@ -2939,7 +2960,7 @@ impl Store {
                     DOC_READS.with(|n| n.set(n.get() + 1));
                     // a 数据表 is not text: its words come from the file's cells; nor is a PDF or code, listed by its name
                     let (table, pdf) = (table_file(&p), raw_file(&p) || self.is_raw(&id));
-                    let Ok(text) = (if table || pdf { Ok(String::new()) } else { crate::vfs::read_to_string(&p) }) else { continue };
+                    let Ok(text) = (if table || pdf { Ok(String::new()) } else { read_text(&p) }) else { continue };
                     let doc = if table || pdf { Document::default() } else { self.parse_doc(&id, &text).unwrap_or_default() };
                     let body = if table { crate::table::block_text(&self.top_dir, &crate::table_model::TableRef::new(p.strip_prefix(&self.top_dir).map(|r| r.to_string_lossy().into_owned()).unwrap_or_default())) } else { doc.plain_text() };
                     let parsed = Parsed { title: doc.title.text.clone(), icon: doc.icon.clone(), body: body.into(), props: doc.props.clone().map(Into::into), reminders: doc.reminders(), links: if table { self.table_links(&p) } else { doc.doc_links() }, files: self.file_refs(&id, &doc), comments: doc.comments.len(), tags: doc.tags(), aliases: doc.aliases() };
@@ -3511,7 +3532,7 @@ impl Store {
                     DOC_READS.with(|n| n.set(n.get() + 1));
                     // a 数据表 is not text: its words come from the file's cells; nor is a PDF or code, listed by its name
                     let (table, pdf) = (table_file(&p), raw_file(&p) || self.is_raw(&id));
-                    let Ok(text) = (if table || pdf { Ok(String::new()) } else { crate::vfs::read_to_string(&p) }) else { continue };
+                    let Ok(text) = (if table || pdf { Ok(String::new()) } else { read_text(&p) }) else { continue };
                     let doc = if table || pdf { Document::default() } else { self.parse_doc(&id, &text).unwrap_or_default() };
                     let body = if table { crate::table::block_text(&self.top_dir, &crate::table_model::TableRef::new(p.strip_prefix(&self.top_dir).map(|r| r.to_string_lossy().into_owned()).unwrap_or_default())) } else { doc.plain_text() };
                     let parsed = Parsed { title: doc.title.text.clone(), icon: doc.icon.clone(), body: body.into(), props: doc.props.clone().map(Into::into), reminders: doc.reminders(), links: if table { self.table_links(&p) } else { doc.doc_links() }, files: self.file_refs(&id, &doc), comments: doc.comments.len(), tags: doc.tags(), aliases: doc.aliases() };
@@ -3697,7 +3718,7 @@ impl Store {
         anyhow::ensure!(!crate::vfs::is_dataless(p), NOT_DOWNLOADED);
         anyhow::ensure!(!links::broken(p), links::GONE);
         // a PDF is not text, code not a document's: there, or not
-        match if raw { crate::vfs::metadata(p).map(|_| String::new()) } else { crate::vfs::read_to_string(p) } {
+        match if raw { crate::vfs::metadata(p).map(|_| String::new()) } else { read_text(p) } {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && crate::disk::placeholder(p).is_some_and(|ph| ph.fs_exists()) => {
                 if let Some(ph) = crate::disk::placeholder(p) { layout::download(&ph); }
                 anyhow::bail!(NOT_DOWNLOADED)
@@ -4314,11 +4335,11 @@ impl Store {
         }
         if self.flat { self.require_markdown_format()?; }
         let id = uuid::Uuid::new_v4().to_string();
-        // Markdown as a page, a PDF as its pages (`Meta::pdf`), anything else in the code editor (`Meta::code`).
-        let markdown = path.file_name().and_then(|n| n.to_str()).and_then(DocKind::of_name).is_some_and(|(_, md)| md);
+        // Markdown as a page, a PDF as its pages (`Meta::pdf`), an `.html` to read (`Meta::html`), a 画板 as one, anything else in the code editor (`Meta::code`).
+        let (kind, markdown) = path.file_name().and_then(|n| n.to_str()).and_then(DocKind::of_name).filter(|(k, _)| *k != DocKind::Table).unwrap_or_default();
         // Made and changed as the file was, not when it was first opened here.
         let (made, changed) = crate::vfs::file_times(&path).unwrap_or((t, t));
-        self.index.insert(id.clone(), Meta { created: made, modified: changed, opened: t, markdown, path: Some(key), ..Default::default() });
+        self.index.insert(id.clone(), Meta { created: made, modified: changed, opened: t, kind, markdown, path: Some(key), ..Default::default() });
         if let Err(e) = self.save_index() { self.index.remove(&id); return Err(e); }
         Ok(id)
     }
@@ -6159,6 +6180,82 @@ mod tests {
         assert_eq!(s.open_local(&p).unwrap(), id);
         s.delete(&id, None).unwrap();
         assert_eq!(crate::vfs::read(&p).unwrap(), b"%PDF-1.7\n\xff\xfe");
+    }
+
+    /// An `.html` opened from outside is that page to read, in whichever encoding, and never written.
+    #[test]
+    fn html_opened_from_outside() {
+        let lib = Lib::new("html-outside");
+        let out = crate::vfs::TestDir::new("html-outside-dir");
+        crate::vfs::create_dir_all(out.path()).unwrap();
+        let mut s = lib.open();
+        let page = "<html><head><title>x</title></head><body><h1>概览</h1><p>这是一段中文正文，用来认出编码。</p></body></html>";
+        for (name, bytes) in [("设计.html", page.as_bytes().to_vec()), ("旧页.HTM", encoding_rs::GBK.encode(page).0.into_owned())] {
+            let p = out.path().join(name);
+            crate::vfs::write(&p, &bytes).unwrap();
+            let id = s.open_local(&p).unwrap();
+            let e = s.list().into_iter().find(|e| e.id == id).expect(name);
+            assert!(e.meta.html() && !e.meta.code() && e.meta.only_read() && e.meta.read_only_file() && e.meta.local(), "{name}");
+            assert_eq!(e.title, stem_of(name));
+            let mut d = s.load_for_edit(&id, false).unwrap();
+            assert_eq!(d.blocks[0].text.text, "概览", "{name}");
+            assert!(s.loaded_html(&id).unwrap().contains("中文正文"));
+            d.blocks[0].text = crate::model::RichText::plain("改了");
+            assert!(s.save(&id, &d).is_err());
+            assert_eq!(s.open_local(&p).unwrap(), id);
+            s.delete(&id, None).unwrap();
+            assert_eq!(crate::vfs::read(&p).unwrap(), bytes, "{name}");
+        }
+    }
+
+    /// A `.base` opened from outside is its text in the code editor, not a table of a folder it is not in.
+    #[test]
+    fn base_opened_from_outside() {
+        let lib = Lib::new("base-outside");
+        let out = crate::vfs::TestDir::new("base-outside-dir");
+        crate::vfs::create_dir_all(out.path()).unwrap();
+        let p = out.path().join("书单.base");
+        crate::vfs::write(&p, "views:\n  - type: table\n").unwrap();
+        let mut s = lib.open();
+        let id = s.open_local(&p).unwrap();
+        let e = s.list().into_iter().find(|e| e.id == id).unwrap();
+        assert!(e.meta.code() && !e.meta.obsidian_base() && e.title == "书单.base");
+        assert!(s.load_for_edit(&id, false).is_ok());
+    }
+
+    /// A `.excalidraw` opened from outside is edited where it is: a picture put on it goes inside the
+    /// file, not as a path into the library; taken off the list, the file stays.
+    #[test]
+    fn board_opened_from_outside() {
+        let lib = Lib::new("board-outside");
+        let out = crate::vfs::TestDir::new("board-outside-dir");
+        crate::vfs::create_dir_all(out.path()).unwrap();
+        let p = out.path().join("流程.excalidraw");
+        crate::vfs::write(&p, r##"{"type":"excalidraw","version":2,"source":"x","elements":[],"appState":{"viewBackgroundColor":"#ffffff"},"files":{}}"##).unwrap();
+        let mut s = lib.open();
+        let id = s.open_local(&p).unwrap();
+        let e = s.list().into_iter().find(|e| e.id == id).unwrap();
+        assert!(e.meta.kind == DocKind::Board && e.meta.local() && !e.meta.code() && e.title == "流程");
+        crate::vfs::create_dir_all(lib.0.join(".assets")).unwrap();
+        crate::vfs::write(lib.0.join(".assets/a.png"), b"png").unwrap();
+        let doc = s.load_for_edit(&id, false).unwrap();
+        let mut bd = crate::whiteboard::Board::from_file(r#"{"type":"excalidraw","version":2,"elements":[{"id":"i","type":"image","x":0,"y":0,"width":9,"height":9,"fileId":"f"}],"files":{"f":{"id":"f","mimeType":"image/png","created":1}}}"#).unwrap();
+        bd.files.values_mut().for_each(|f| f.path = Some(".assets/a.png".into()));
+        s.save(&id, &crate::whiteboard::file_doc(bd.clone(), &doc.title.text)).unwrap();
+        let text = crate::vfs::read_to_string(&p).unwrap();
+        assert!(text.contains("data:image/png;base64,cG5n") && !text.contains(".assets"), "{text}");
+        assert!(s.refresh_external(&id).unwrap().is_none());
+        // the library's copy gone (cleaned up as unused): the file keeps its picture
+        crate::vfs::remove_file(lib.0.join(".assets/a.png")).unwrap();
+        bd.elements.iter_mut().for_each(|e| e.x = 5.);
+        s.save(&id, &crate::whiteboard::file_doc(bd, &doc.title.text)).unwrap();
+        let text = crate::vfs::read_to_string(&p).unwrap();
+        assert!(text.contains("data:image/png;base64,cG5n") && !text.contains(".assets") && text.contains(r#""x": 5"#), "{text}");
+        drop(s);
+        let mut s = lib.open();
+        assert!(s.list().iter().any(|e| e.id == id && e.meta.kind == DocKind::Board), "the same page after a restart");
+        s.delete(&id, None).unwrap();
+        assert!(p.fs_is_file());
     }
 
     /// A folder of very many files (a repository) is listed in good time.
