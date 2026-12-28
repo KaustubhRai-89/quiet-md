@@ -4113,6 +4113,17 @@ impl Store {
 
     /// `create_markdown` into folder `parent`, like `create_from_in`.
     pub fn create_markdown_in(&mut self, doc: &Document, front: &str, parent: Option<&str>) -> Result<String> {
+        self.create_markdown_with(doc, front, parent, None)
+    }
+
+    /// Import the source as read (after any SiYuan conversion). With no
+    /// attachment paths to localise, retain even spacing the model can't express.
+    pub fn import_markdown_in(&mut self, doc: &Document, source: &str, parent: Option<&str>) -> Result<String> {
+        let front = crate::markdown::front_matter(source.trim_start_matches('\u{feff}')).0;
+        self.create_markdown_with(doc, front, parent, doc.asset_sources().is_empty().then_some(source))
+    }
+
+    fn create_markdown_with(&mut self, doc: &Document, front: &str, parent: Option<&str>, source: Option<&str>) -> Result<String> {
         let id = uuid::Uuid::new_v4().to_string();
         let lock = self.begin_write()?;
         self.validate_folder(None, parent)?;
@@ -4126,11 +4137,15 @@ impl Store {
             self.index.insert(id.clone(), Meta { created: t, modified: t, rel, ..Default::default() });
             derive_tree(&mut self.index);
         }
-        // Its pictures relative to its folder, as a save writes them: the library can move.
-        let file = self.path(&id);
-        // The page's own 属性 when it has some; else the front matter it was given.
-        let front = match doc.props.as_deref().filter(|y| !crate::props::is_empty(y)) { Some(yaml) => crate::markdown::framed_front(yaml, front), None => front.to_string() };
-        let text = format!("{front}{}", crate::markdown::write_file_with(doc, "", &crate::markdown::Options { library_dir: Some(&self.top_dir), dir: file.parent(), tables: Some(crate::table::block_markdown), ..Default::default() }).text);
+        let rendered;
+        let text = if let Some(source) = source { source } else {
+            // Its pictures relative to its folder, as a save writes them: the library can move.
+            let file = self.path(&id);
+            // The page's own 属性 when it has some; else the front matter it was given.
+            let front = match doc.props.as_deref().filter(|y| !crate::props::is_empty(y)) { Some(yaml) => crate::markdown::framed_front(yaml, front), None => front.to_string() };
+            rendered = format!("{front}{}", crate::markdown::write_file_with(doc, "", &crate::markdown::Options { library_dir: Some(&self.top_dir), dir: file.parent(), tables: Some(crate::table::block_markdown), ..Default::default() }).text);
+            &rendered
+        };
         if let Err(e) = self.write_file(&self.path(&id), text.as_bytes()).and_then(|_| self.save_index()) { self.index.remove(&id); return Err(e); }
         self.record_file_change(&id, None);
         drop(lock);
@@ -4391,7 +4406,7 @@ impl Store {
     }
 
     /// A sync or interrupted restore can leave an unindexed duplicate (#905).
-    /// Never replace another revision, a folder, a link, or a recorded item.
+    /// Never replace another revision, a nonempty folder, a link, or a recorded item.
     fn trash_available(&self, id: &str, target: &Path) -> bool {
         // A synced trash record may arrive before its file. Its ID is reserved
         // even when the target is missing, possibly with a different extension.
@@ -4400,7 +4415,20 @@ impl Store {
             Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
             Ok(m) => m,
         };
-        if !existing.is_file() || crate::vfs::is_dataless(target) { return false }
+        if crate::vfs::is_dataless(target) { return false }
+        if existing.is_dir() {
+            // A restored folder can leave an empty shell. Even a hidden file
+            // or a failed listing keeps the whole group out of the trash.
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if existing.file_attributes() & 0x400 != 0 { return false } // FILE_ATTRIBUTE_REPARSE_POINT
+            }
+            return self.index.get(id).is_some_and(|m| m.folder.is_some())
+                && self.path(id).fs_symlink_metadata().is_ok_and(|m| m.is_dir())
+                && target.fs_read_dir().is_ok_and(|mut entries| entries.next().is_none());
+        }
+        if !existing.is_file() { return false }
         let from = self.path(id);
         let Ok(source) = from.fs_symlink_metadata() else { return false };
         if !source.is_file() || source.len() != existing.len() || crate::vfs::is_dataless(&from) { return false }
@@ -4447,6 +4475,15 @@ impl Store {
         }
         crate::vfs::create_dir_all(self.trash_dir())?;
         let left: Vec<String> = items.iter().filter_map(|(id, _)| self.index.get(id)?.parent.clone()).collect();
+        // Unix rename atomically replaces an empty directory. Windows needs
+        // it gone first. Never recurse, even if a sync adds a file mid-delete.
+        #[cfg(windows)]
+        for ((id, _), target) in items.iter().zip(&targets) {
+            if self.index.get(id).is_some_and(|m| m.folder.is_some()) && target.fs_try_exists()? {
+                anyhow::ensure!(self.trash_available(id, target), "回收站已存在同名文档，未覆盖：{id}");
+                crate::vfs::remove_dir(target)?;
+            }
+        }
         // Persist destination metadata before moving content. An interrupted
         // move leaves extra index entries, never an unindexed trashed file.
         self.write_trash(&trash)?;
@@ -9340,6 +9377,55 @@ mod tests {
         assert_eq!(crate::vfs::read(&trash).unwrap(), bytes);
         s.restore(&id).unwrap();
         assert_eq!(crate::vfs::read(s.path(&id)).unwrap(), bytes);
+    }
+
+    #[test]
+    fn an_unrecorded_empty_trash_folder_allows_deletion_and_restore() {
+        let lib = Lib::new("trash-empty-folder");
+        let mut s = lib.open();
+        let f = s.create_folder("夹", None).unwrap();
+        let page = s.create_from_in(&doc("甲"), Some(&f)).unwrap();
+        let bytes = crate::vfs::read(s.path(&page)).unwrap();
+        let target = s.trash_path(&f);
+        crate::vfs::create_dir_all(&target).unwrap();
+        assert!(s.list_trash().is_empty());
+        crate::vfs::write(s.trash_path(&page), &bytes).unwrap();
+        crate::vfs::write(s.path(&f).join("附件.bin"), b"attachment").unwrap();
+        let hidden = target.join(".hidden");
+        crate::vfs::write(&hidden, b"other").unwrap();
+        assert!(s.delete(&f, None).is_err());
+        assert_eq!(crate::vfs::read(&hidden).unwrap(), b"other");
+        assert_eq!(crate::vfs::read(s.path(&page)).unwrap(), bytes);
+        crate::vfs::remove_file(&hidden).unwrap();
+        s.delete(&f, None).unwrap();
+        assert_eq!(s.list_trash().len(), 1);
+        assert_eq!(crate::vfs::read(target.join("附件.bin")).unwrap(), b"attachment");
+        let mut s = lib.open();
+        s.restore(&f).unwrap();
+        assert_eq!(crate::vfs::read(s.path(&page)).unwrap(), bytes);
+        assert_eq!(crate::vfs::read(s.path(&f).join("附件.bin")).unwrap(), b"attachment");
+    }
+
+    #[test]
+    fn empty_trash_folder_requires_a_local_unrecorded_directory() {
+        let lib = Lib::new("trash-folder-guard");
+        let mut s = lib.open();
+        let f = s.create_folder("夹", None).unwrap();
+        let target = s.trash_path(&f);
+        crate::vfs::create_dir_all(&target).unwrap();
+        crate::vfs::set_dataless(&target, true);
+        assert!(!s.trash_available(&f, &target));
+        crate::vfs::set_dataless(&target, false);
+        assert!(s.trash_available(&f, &target));
+        s.trash.insert(f.clone(), Trashed { meta: s.index[&f].clone(), deleted: now(), root: None, link: None });
+        assert!(!s.trash_available(&f, &target));
+        #[cfg(unix)]
+        {
+            s.trash.remove(&f);
+            crate::vfs::remove_dir(&target).unwrap();
+            std::os::unix::fs::symlink(s.path(&f), &target).unwrap();
+            assert!(!s.trash_available(&f, &target));
+        }
     }
 
     #[test]
