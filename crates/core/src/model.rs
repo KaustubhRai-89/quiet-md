@@ -234,6 +234,9 @@ pub struct RichText {
     pub runs: Vec<Run>,
 }
 
+// Inline embeds and footnotes that Markdown keeps as literal runs.
+pub(crate) static MARKDOWN_EMBED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"!\[\[[^\[\]\r\n]+\]\]|!\[[^\[\]\r\n]*\]\((?:<[^<>\r\n]*>[^()\r\n]*|[^()\r\n]+)\)|\[\^[^\[\]\^\\\s]+\]").unwrap());
+
 impl RichText {
     /// The text with equations replaced by their LaTeX source and other inline
     /// objects dropped.
@@ -300,6 +303,33 @@ impl RichText {
             off += r.len;
             (range, &r.marks)
         })
+    }
+
+    /// Match whole tags across formatting runs. A link or code run anywhere
+    /// inside the tag excludes it from both search and pointer interaction.
+    pub fn tag_spans(&self) -> Vec<(Range<usize>, &str)> {
+        let mut tags = crate::props::tag_spans(&self.text);
+        if tags.is_empty() { return tags }
+        let mut excluded = self.spans().filter(|(_, m)| m.code || m.link.is_some()).peekable();
+        tags.retain(|(r, _)| {
+            while excluded.peek().is_some_and(|(s, _)| s.end <= r.start) { excluded.next(); }
+            excluded.peek().is_none_or(|(s, _)| s.start >= r.end)
+        });
+        // Inline images and wiki embeds are kept as words, not link marks.
+        // Stay inside one run so delimiters in code cannot swallow a real tag.
+        if !tags.is_empty() && self.text.contains("![") {
+            let text = self.text.as_str();
+            let mut embeds = self.spans().filter(|(_, m)| !m.code && m.link.is_none()).flat_map(move |(r, _)| {
+                let start = r.start;
+                MARKDOWN_EMBED.find_iter(&text[r]).filter(|m| m.as_str().starts_with('!'))
+                    .map(move |m| start + m.start()..start + m.end())
+            }).peekable();
+            tags.retain(|(r, _)| {
+                while embeds.peek().is_some_and(|s| s.end <= r.start) { embeds.next(); }
+                embeds.peek().is_none_or(|s| s.start >= r.end)
+            });
+        }
+        tags
     }
 
     pub fn marks_at(&self, offset: usize) -> Marks {
@@ -1240,7 +1270,9 @@ impl Document {
         fn walk(blocks: &[Block], out: &mut Vec<String>) {
             for b in blocks {
                 if !matches!(b.kind, BlockKind::Code { .. }) && b.text.text.contains('#') {
-                    for (r, m) in b.text.spans() { if !m.code && m.link.is_none() { crate::props::body_tags(&b.text.text[r], out) } }
+                    for (_, tag) in b.text.tag_spans() {
+                        if !out.iter().any(|o| o.eq_ignore_ascii_case(tag)) { out.push(tag.to_string()); }
+                    }
                 }
                 walk(&b.children, out);
                 if let BlockKind::Table(t) = &b.kind { for c in t.rows.iter().flatten() { walk(&c.blocks, out) } }
@@ -1476,6 +1508,34 @@ pub fn new_id(prefix: char) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formatted_tags_match_across_runs_but_not_inside_identifiers_or_links() {
+        let mut t = RichText::plain("api");
+        let bold = Marks { bold: true, ..Default::default() };
+        t.push("#internal", bold.clone());
+        t.push(" #read", Marks::default());
+        t.push("ing", bold.clone());
+        t.push("/笔记 #skip", Marks::default());
+        t.push("code #second", Marks { code: true, ..Default::default() });
+        t.push(" #ref", Marks::default());
+        t.push("erence #url", Marks { link: Some("https://example.org".into()), ..Default::default() });
+        t.push(" #标签 #READING/笔记 #f", Marks::default());
+        t.push("ff", bold);
+        let seen: Vec<_> = t.tag_spans().into_iter().map(|(r, _)| &t.text[r]).collect();
+        assert_eq!(seen, ["#reading/笔记", "#标签", "#READING/笔记"]);
+        let doc = Document { blocks: vec![Block::new(BlockKind::Text, t)], ..Default::default() };
+        assert_eq!(doc.tags(), ["reading/笔记", "标签"]);
+    }
+
+    #[test]
+    fn tags_exclude_colour_values_and_image_captions_across_formatting() {
+        let mut t = RichText::plain("color: ");
+        t.push("#0af", Marks { bold: true, ..Default::default() });
+        t.push(" ![图 #sample](file.png) ![[file #demo]] #abc #rex #a123", Marks::default());
+        let doc = Document { blocks: vec![Block::new(BlockKind::Text, t)], ..Default::default() };
+        assert_eq!(doc.tags(), ["abc", "rex", "a123"]);
+    }
 
     /// #791: a 倒计时 set to notify comes due with the 日期提醒, at the first ms it shows 0; one
     /// not set to notify, or never started, does not.

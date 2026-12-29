@@ -2419,11 +2419,10 @@ fn inline(t: &RichText, files: &mut impl FnMut(&InlineKind) -> Option<String>) -
             format!("{tick}{pad}{body}{pad}{tick}")
         } else {
             // Embeds, and footnotes (`[^1]`, a definition's `[^1]:`), stay as written: escaped they would be text.
-            static EMBED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"!\[\[[^\[\]\r\n]+\]\]|!\[[^\[\]\r\n]*\]\((?:<[^<>\r\n]*>[^()\r\n]*|[^()\r\n]+)\)|\[\^[^\[\]\^\\\s]+\]").unwrap());
             let mut escaped = String::new();
             let mut end = 0;
             // `[^1](x)` would read back as a link: that one is escaped.
-            for span in EMBED.find_iter(body).filter(|m| !(m.as_str().starts_with("[^") && body[m.end()..].starts_with('('))) {
+            for span in crate::model::MARKDOWN_EMBED.find_iter(body).filter(|m| !(m.as_str().starts_with("[^") && body[m.end()..].starts_with('('))) {
                 escaped.push_str(&escape_in(&line, at + lead.len() + end..at + lead.len() + span.start()));
                 wrapped |= run_on(&mut escaped, 0, span.as_str()).is_some();
                 escaped.push_str(span.as_str());
