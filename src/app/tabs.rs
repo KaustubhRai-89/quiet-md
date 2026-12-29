@@ -191,6 +191,17 @@ impl Workspace {
             if !cfg!(mobile) && !p.outline_open && let Some(pinned) = p.outline_pinned && ed.read(cx).cat_pinned != pinned {
                 ed.update(cx, |e, cx| { e.cat_pinned = pinned; cx.notify(); });
             }
+            // Two tabs can hold separate editors of the same page. The other
+            // one may have changed the shared reading preference while this
+            // one was parked. Leave a preview or live IME composition alone.
+            let e = ed.read(cx);
+            if !e.board_file && !e.table_file && e.marked.is_none() && !self.previewing(cx)
+                && self.opening.is_none() && self.downloading.is_none()
+                && let Some(id) = self.current.as_ref()
+                && let Some(entry) = self.entries.iter().find(|entry| &entry.id == id) {
+                let read_only = e.locked || entry.meta.reading || entry.meta.only_read();
+                if e.read_only != read_only { ed.update(cx, |e, cx| e.set_read_only(read_only, cx)); }
+            }
             // Ctrl+Tab changes the page underneath an open search dialog.
             // Keep the query in the field instead of typing into that document.
             if !self.search_open && !cfg!(mobile) { let f = ed.read(cx).focus.clone(); window.focus(&f, cx); }
