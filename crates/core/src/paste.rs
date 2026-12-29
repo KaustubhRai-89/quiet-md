@@ -221,15 +221,29 @@ fn all_in_code(n: &Handle) -> bool {
     walk(n, &mut code) && code
 }
 
+// Only the effective declarations identify a code editor. A later font shorthand
+// also replaces font-family, unless the earlier declaration was important.
+fn code_style<'a>(st: &'a [(String, String)], keys: &[&str]) -> Option<&'a str> {
+    let mut last = None;
+    for (k, v) in st.iter().rev() {
+        if !keys.contains(&k.as_str()) || v.is_empty() { continue }
+        if let Some((value, priority)) = v.rsplit_once('!') && priority.trim() == "important" {
+            return Some(value.trim_end())
+        }
+        last.get_or_insert(v.as_str());
+    }
+    last
+}
+
 /// The box a code editor puts its copy in: `white-space: pre` in a monospace face.
 fn editor_code(st: &[(String, String)]) -> bool {
-    st.iter().any(|(k, v)| k == "white-space" && v == "pre") && mono(st)
+    code_style(st, &["white-space"]) == Some("pre") && mono(st)
 }
 
 /// A monospace face set in `font-family` or the `font` shorthand.
 fn mono(st: &[(String, String)]) -> bool {
     const FACES: [&str; 12] = ["monospace", "menlo", "consolas", "monaco", "courier", "sf mono", "jetbrains mono", "fira code", "cascadia", "roboto mono", "source code", "ubuntu mono"];
-    st.iter().any(|(k, v)| (k == "font-family" || k == "font") && FACES.iter().any(|m| v.contains(m)))
+    code_style(st, &["font-family", "font"]).is_some_and(|v| FACES.iter().any(|m| v.contains(m)))
 }
 
 /// A `<pre>` that is code: a language, all its text in `<code>`, or set in a monospace face of
@@ -1416,11 +1430,22 @@ fn drawn_table(group: &[String]) -> Option<Vec<String>> {
 
 /// Lines of code a terminal drew without their fences: most of them look like code.
 fn looks_code(group: &[String]) -> bool {
-    const LEADS: &[&str] = &["fn ", "pub ", "let ", "use ", "impl ", "struct ", "enum ", "match ", "if ", "} else", "for ", "while ", "return", "def ", "class ", "import ", "from ", "const ", "var ", "function ", "async ", "await ", "export ", "#include", "int ", "void ", "package ", "func ", "$ ", ">>> ", "//", "# ", "SELECT ", "try", "except", "catch"];
+    const LEADS: &[&str] = &["fn ", "pub ", "let ", "use ", "impl ", "struct ", "enum ", "match ", "if ", "} else", "for ", "while ", "def ", "class ", "import ", "from ", "const ", "var ", "function ", "async ", "await ", "export ", "#include", "int ", "void ", "package ", "func ", "$ ", ">>> ", "//", "# ", "SELECT "];
     if group.len() < 2 || md_block_start(group[0].trim_start()) { return false; }
+    // A wrapped sentence can start several lines with "if", "for" or "use".
+    // Keep the keyword heuristic for indented bodies and lines with code syntax.
+    if group.last().is_some_and(|l| l.trim_end().ends_with(['.', '?', '!', '。', '？', '！']))
+        && group.iter().all(|l| indent_of(l) == indent_of(&group[0]) && l.split_whitespace().nth(1).is_some()
+            && l.chars().all(|c| c.is_alphabetic() || c.is_whitespace() || ".,?!，。？！".contains(c))) { return false }
     let code = group.iter().filter(|l| {
         let t = l.trim();
-        t.ends_with(['{', '}', ';', '[', ']']) || t.starts_with(['}', ')', ']', '@']) || LEADS.iter().any(|k| t.starts_with(k)) || t.contains(" = ") || t.contains("=>") || t.contains("::") || t.contains("();")
+        // Match whole keywords, not wrapped prose such as "trying" and "returning" (#619).
+        let keyword = ["return", "try", "except", "catch"].iter().any(|k| {
+            t.strip_prefix(k).is_some_and(|rest| !rest.starts_with(|c: char| c == '_' || c.is_alphanumeric()))
+        });
+        keyword || t.ends_with(['{', '}', ';', '[', ']']) || t.starts_with(['}', ')', ']', '@']) || LEADS.iter().any(|k| t.starts_with(k))
+            // An inline example in an explanation is not a bare code line.
+            || [" = ", "=>", "::", "();"].iter().any(|op| next_delim(t, 0, op).is_some())
     }).count();
     code * 5 >= group.len() * 3
 }
@@ -3761,6 +3786,47 @@ mod code_paste_tests {
         assert_eq!(html("<p><code>inline</code> 正文</p>"), [false]);
         // White space kept, but not in a monospace face (a chat app's message).
         assert_eq!(html("<div style=\"white-space: pre\">一\n二</div>"), [false]);
+    }
+
+    #[test]
+    fn overridden_pre_whitespace_does_not_make_web_prose_a_code_block() {
+        let paste = |ws: &str| super::html_to_blocks(&format!("<div style='font-family:monospace;{ws}'>Keep this text</div>"));
+        for ws in ["white-space:pre-wrap", "white-space:pre; white-space:pre-wrap", "white-space:pre-wrap!important; white-space:pre"] {
+            let blocks = paste(ws);
+            assert_eq!(kinds(&blocks), [false], "{ws}");
+            assert_eq!(blocks[0].text.text, "Keep this text");
+        }
+        assert_eq!(kinds(&paste("white-space:pre-wrap; white-space:pre")), [true]);
+        assert_eq!(kinds(&paste("white-space:pre ! important; white-space:pre-wrap")), [true]);
+        assert_eq!(kinds(&paste("white-space:pre; font: 14px Arial")), [false]);
+        assert_eq!(kinds(&paste("white-space:pre; font-family: Arial !important; font-family: Menlo")), [false]);
+        assert_eq!(kinds(&paste("white-space:pre; font:14px Arial; font-family:Menlo")), [true]);
+    }
+
+    #[test]
+    fn terminal_inline_code_examples_do_not_fence_the_explanation() {
+        let text = "• Compare `foo = bar` with\n  the ``a::b`` example.";
+        let md = super::terminal_text(text).unwrap();
+        assert_eq!(md, "Compare `foo = bar` with the ``a::b`` example.");
+        let blocks = super::markdown_to_blocks(&md, super::Off::default());
+        assert_eq!(kinds(&blocks), [false]);
+        assert_eq!(blocks[0].text.text, "Compare foo = bar with the a::b example.");
+        assert_eq!(blocks[0].text.runs.iter().filter(|r| r.marks.code).count(), 2);
+        let code = "• name = `value`\n  log();";
+        assert_eq!(super::terminal_text(code).unwrap(), "```\nname = `value`\nlog();\n```");
+    }
+
+    #[test]
+    fn terminal_prose_with_keyword_prefixes_stays_text() {
+        use super::terminal_text as t;
+        let prose = "• trying to avoid\n  catching colds while\n  returning home";
+        assert_eq!(t(prose).unwrap(), "trying to avoid catching colds while returning home");
+        let wrapped = "• if you need help,\n  use the example\n  from the guide.";
+        assert_eq!(t(wrapped).unwrap(), "if you need help, use the example from the guide.");
+        let imports = "• from os import path\n  import sys";
+        assert_eq!(t(imports).unwrap(), "```\nfrom os import path\nimport sys\n```");
+        let code = "• try:\n      return result\n  except Exception:\n      return None";
+        assert_eq!(t(code).unwrap(), "```\ntry:\n    return result\nexcept Exception:\n    return None\n```");
     }
 
     #[test]
