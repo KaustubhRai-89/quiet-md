@@ -571,6 +571,7 @@ pub struct Workspace {
     pub(crate) tab_pending: Option<String>,
     pub status: SaveStatus,
     pub row_menu: Option<RowMenu>,
+    picking_folders: bool,
     /// The document and its folder's count of conflict records the editor's bars were read for.
     pub conflicts_for: Option<(String, usize)>,
     pub rename: Option<Rename>,
@@ -904,6 +905,7 @@ impl Workspace {
             preloaded: None,
             status: SaveStatus::Idle,
             row_menu: None,
+            picking_folders: false,
             conflicts_for: None,
             rename: None,
             file_history: Default::default(),
