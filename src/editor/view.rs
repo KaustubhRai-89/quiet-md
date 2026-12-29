@@ -3043,7 +3043,7 @@ impl Editor {
             super::image::localize_images_in(&dir, &mut b);
             b
         });
-        let html = if plain || !rich_target { None } else { crate::paste::rich_paste(html, text.as_deref(), image.is_some()).map(keep).filter(|b| !b.is_empty()) };
+        let html = if plain || !rich_target { None } else { super::image::pasted_html(html, text.as_deref(), &dir, image.as_ref().map_or(0, Vec::len), originals).map(keep).filter(|b| !b.is_empty()) };
         // HTML that only restates the text (a lone link to it, or the text
         // itself) pastes as text, so Markdown in it still converts.
         let restates = |b: &Vec<Block>| match (b.as_slice(), &text) {

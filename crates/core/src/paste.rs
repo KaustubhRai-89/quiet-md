@@ -1117,21 +1117,118 @@ fn web_url(s: &str) -> Option<String> {
     (l.starts_with("http://") || l.starts_with("https://")).then_some(s)
 }
 
-/// The picture an `<img>` shows once loaded: its lazy address first, then `src` unless that's a
-/// placeholder (an inline SVG or GIF, or nothing), then the largest of `srcset`.
+/// A URL can itself contain commas (CDN transformations, signed queries). Only a
+/// trailing comma or a comma after the descriptor separates candidates.
+fn largest_image(mut set: &str, address: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let mut best = None;
+    let mut largest = 0.;
+    while !set.is_empty() {
+        set = set.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ',');
+        let end = set.find(|c: char| c.is_ascii_whitespace()).unwrap_or(set.len());
+        let (url, rest) = set.split_at(end);
+        set = rest;
+        let descriptor = if url.ends_with(',') { "" } else {
+            let (d, tail) = rest.split_once(',').unwrap_or((rest, ""));
+            set = tail;
+            d.trim()
+        };
+        let size = if descriptor.is_empty() { 1. } else {
+            let Some(value) = descriptor.strip_suffix(['w', 'x']).and_then(|v| v.parse::<f64>().ok()) else { continue };
+            value
+        };
+        if size.is_finite() && size >= largest && size > 0.
+            && let Some(u) = address(url.trim_end_matches(',')) {
+            best = Some(u);
+            largest = size;
+        }
+    }
+    best
+}
+
+// A copied <picture> can leave the <img> empty or with a browser-only blob URL.
+// Only consider its own preceding sources, after the img's usable addresses.
+fn picture_source(n: &Handle, address: impl Fn(&str) -> Option<String> + Copy) -> Option<String> {
+    let parent = n.parent.take();
+    let picture = parent.as_ref().and_then(|w| w.upgrade());
+    n.parent.set(parent);
+    let picture = picture?;
+    if tag(&picture).as_deref() != Some("picture") { return None }
+    for child in picture.children.borrow().iter() {
+        if std::rc::Rc::ptr_eq(child, n) { break }
+        if tag(child).as_deref() != Some("source") { continue }
+        if let Some(kind) = attr(child, "type") && !kind.trim().is_empty()
+            && !matches!(kind.trim().to_ascii_lowercase().as_str(), "image/jpeg" | "image/png" | "image/gif" | "image/webp" | "image/svg+xml") { continue }
+        for key in ["data-srcset", "data-lazy-srcset", "srcset"] {
+            if let Some(url) = attr(child, key).and_then(|s| largest_image(&s, address)) { return Some(url) }
+        }
+    }
+    None
+}
+
+fn inline_picture(s: &str) -> bool {
+    if !s.get(..11).is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:image/")) { return false }
+    let Some((_, mut data)) = s.split_once(',') else { return false };
+    // Skip escaped whitespace without allocating or decoding a full image for each candidate.
+    loop {
+        data = data.trim_start();
+        if !data.starts_with('%') { return !data.is_empty() }
+        let Some(code) = data.get(1..3).and_then(|s| u8::from_str_radix(s, 16).ok()) else { return true };
+        if !code.is_ascii_whitespace() { return true }
+        data = &data[3..];
+    }
+}
+
+// A truncated placeholder (e.g. "data:image/png;base64,...") must not
+// displace a usable alternative. Check the alphabet and padding without
+// allocating a decoded image. Keep the original src as the final fallback.
+fn inline_candidate(s: &str) -> bool {
+    if !inline_picture(s) { return false }
+    let Some((head, payload)) = s.split_once(',') else { return false };
+    if !head.rsplit(';').next().is_some_and(|t| t.eq_ignore_ascii_case("base64")) { return true }
+    let mut bytes = payload.bytes().filter(|b| !b.is_ascii_whitespace());
+    let (mut symbols, mut padding) = (0usize, 0usize);
+    while let Some(mut b) = bytes.next() {
+        if b == b'%' {
+            let mut digit = || bytes.next().and_then(|c| (c as char).to_digit(16));
+            let (Some(a), Some(z)) = (digit(), digit()) else { return false };
+            b = (a * 16 + z) as u8;
+            if b.is_ascii_whitespace() { continue }
+        }
+        match b {
+            b'=' if padding < 2 => padding += 1,
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' if padding == 0 => symbols += 1,
+            _ => return false,
+        }
+    }
+    symbols > 0 && symbols % 4 != 1 && (padding == 0 || (symbols + padding).is_multiple_of(4))
+}
+
+/// A browser-only blob needs a portable alternative. Never treat a
+/// lazy attribute or a responsive source as a local file.
 fn image_src(n: &Handle) -> Option<String> {
     if let Some(u) = LAZY_SRC.iter().find_map(|k| attr(n, k).and_then(|v| web_url(&v))) { return Some(u) }
     let src = attr(n, "src").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    let placeholder = src.as_deref().is_none_or(|s| { let l = s.to_ascii_lowercase(); l.starts_with("data:image/svg") || l.starts_with("data:image/gif") });
-    let set = || attr(n, "srcset").or_else(|| attr(n, "data-srcset")).and_then(|v| {
-        // "a.jpg 1x, b.jpg 2x" / "a.jpg 400w, b.jpg 800w": the last is the largest.
-        v.split(',').filter_map(|c| c.split_whitespace().next().and_then(web_url)).next_back()
-    });
-    match src {
-        Some(_) if placeholder => set().or(src),
-        Some(s) => Some(web_url(&s).unwrap_or(s)),
-        None => set(),
+    if let Some(s) = &src {
+        if let Some(web) = web_url(s) { return Some(web) }
+        if s.starts_with("file://") { return src }
+        if inline_candidate(s) {
+            let head = s.split(',').next().unwrap_or_default().to_ascii_lowercase();
+            if !head.starts_with("data:image/svg") && !head.starts_with("data:image/gif") { return src }
+        }
+        if !s.contains(':') && PAGE_DIR.with(|d| d.borrow().as_ref().is_some_and(|p| !p.as_os_str().is_empty())) { return src }
     }
+    let sets = ["data-srcset", "data-lazy-srcset", "srcset"];
+    if let Some(url) = sets.iter().find_map(|k| attr(n, k).and_then(|v| largest_image(&v, web_url)))
+        .or_else(|| picture_source(n, web_url)) { return Some(url) }
+    // A report may carry the actual bytes alongside a browser-only blob.
+    // Only use inline candidates when there is no usable address above.
+    let inline = |s: &str| {
+        let s = s.trim();
+        inline_candidate(s).then(|| s.to_owned())
+    };
+    LAZY_SRC.iter().find_map(|k| attr(n, k).and_then(|v| inline(&v)))
+        .or_else(|| sets.iter().find_map(|k| attr(n, k).and_then(|v| largest_image(&v, inline))))
+        .or_else(|| picture_source(n, inline)).or(src)
 }
 
 thread_local! {
@@ -1168,10 +1265,44 @@ fn count(n: &Handle, name: &str) -> usize {
 }
 
 fn image(n: &Handle) -> Option<Block> {
-    let src = image_src(n)?;
-    let l = src.to_ascii_lowercase();
+    let mut src = image_src(n)?;
     let page = PAGE_DIR.with(|d| d.borrow().clone());
-    let src = if l.starts_with("http://") || l.starts_with("https://") || l.starts_with("data:image/") {
+    let src = if inline_picture(&src) {
+        // Reports may wrap base64 at 76 columns. Never fold the payload's
+        // case or strip spaces from an SVG written out as text.
+        let comma = src.find(',')?;
+        let header = &mut src[..comma];
+        let mime = header.find(';').unwrap_or(header.len());
+        header[..mime].make_ascii_lowercase();
+        let flag = header.len().saturating_sub(";base64".len());
+        if header.get(flag..).is_some_and(|s| s.eq_ignore_ascii_case(";base64")) {
+            header[flag..].make_ascii_lowercase();
+            if src[comma+1..].bytes().any(|b| b.is_ascii_whitespace()) {
+                let mut payload = false;
+                src.retain(|c| {
+                    payload |= c == ',';
+                    !payload || !c.is_ascii_whitespace()
+                });
+            }
+            // Data URLs escape bytes, not form fields. Keep literal '+' intact.
+            if src[comma+1..].contains('%') {
+                let decoded = percent_decode(&src[comma+1..]);
+                src.truncate(comma+1);
+                src.extend(decoded.chars().filter(|c| !c.is_ascii_whitespace()));
+            }
+            // Browsers accept omitted padding. The image store uses strict base64.
+            let data = &src[comma+1..];
+            if !data.contains('=') {
+                match data.len() % 4 {
+                    2 => src.push_str("=="),
+                    3 => src.push('='),
+                    _ => {}
+                }
+            }
+        }
+        src
+    } else if web_url(&src).is_some() || (page.is_none() && src.starts_with("file:///")) {
+        // Keep escaped delimiters until the clipboard file URL is resolved once.
         src
     } else if let Some(p) = src.strip_prefix("file://") {
         percent_decode(p)
@@ -1193,6 +1324,11 @@ fn image(n: &Handle) -> Option<Block> {
 pub fn percent_decode_str(s: &str) -> String { percent_decode(s) }
 
 fn percent_decode(s: &str) -> String {
+    String::from_utf8_lossy(&percent_decode_bytes(s)).into_owned()
+}
+
+/// Binary data URLs contain arbitrary octets. Decoding as text would replace non-UTF-8 bytes.
+pub fn percent_decode_bytes(s: &str) -> Vec<u8> {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -1209,7 +1345,7 @@ fn percent_decode(s: &str) -> String {
             i += 1;
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }
 
 fn width_px(n: &Handle) -> Option<f32> {
@@ -3206,6 +3342,98 @@ mod tests {
         let t = table_of(&b).unwrap_or_else(|| panic!("{b:?}"));
         assert_eq!((t.rows.len(), t.rows[0].len()), (2, 2));
         assert_eq!((cell_text(t, 0, 1), cell_text(t, 1, 1)), ("常用中间件".into(), "12".into()));
+    }
+
+    #[test]
+    fn clipboard_image_data_decodes_once_and_restores_missing_padding() {
+        for (src, expected) in [
+            ("DATA:IMAGE/PNG;BASE64,%2B%0A%2F8%3D", "data:image/png;base64,+/8="),
+            ("data:image/png;base64,%2&#10;B%2F8%3D", "data:image/png;base64,+/8="),
+            ("data:image/png;base64,+/8", "data:image/png;base64,+/8="),
+            ("data:image/png;base64,YQ", "data:image/png;base64,YQ=="),
+            ("data:image/png;base64,%252BYQ==", "data:image/png;base64,%2BYQ=="),
+            ("data:image/svg+xml,%3Csvg%3E", "data:image/svg+xml,%3Csvg%3E"),
+            ("https://cdn/a%2Bb.png", "https://cdn/a%2Bb.png"),
+        ] {
+            let blocks = html_to_blocks(&format!(r#"<img src="{src}">"#));
+            assert!(matches!(&blocks[0].kind, super::BlockKind::Image { src, .. } if src == expected), "{src}");
+        }
+    }
+
+    #[test]
+    fn clipboard_report_recovers_portable_sources_for_browser_blobs() {
+        let html = concat!(
+            r#"<figure><img src="blob:https://x/1" data-original="data:image/png;base64,iVBORw0KGgo="><figcaption>One</figcaption></figure>"#,
+            r#"<img src="blob:https://x/2" srcset="" data-srcset="//cdn.example.com/a.png 1x, //cdn.example.com/b.png 2x">"#,
+            r#"<picture><source srcset="https://example.org/src.png"><img src="blob:https://x/3"></picture>"#,
+            r#"<picture><source srcset="https://example.org/other.png"><img src="https://example.org/keep.png"></picture>"#,
+            r#"<figure><picture><source srcset="data:image/png;base64,YQ== 2x"><img src="blob:x"></picture><figcaption>Five</figcaption></figure>"#,
+            r#"<img src="blob:https://x/4"><img src="blob:https://x/5" data-original="data:text/plain,abc">"#,
+        );
+        let images = html_to_blocks(html).into_iter().filter_map(|b| match b.kind {
+            super::BlockKind::Image { src, caption, .. } => Some((src, caption)), _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(images.iter().map(|i| i.0.as_str()).collect::<Vec<_>>(), [
+            "data:image/png;base64,iVBORw0KGgo=", "https://cdn.example.com/b.png",
+            "https://example.org/src.png", "https://example.org/keep.png", "data:image/png;base64,YQ==",
+        ]);
+        assert_eq!(images[0].1.as_deref(), Some("One"));
+        assert_eq!(images[4].1.as_deref(), Some("Five"));
+    }
+
+    #[test]
+    fn inline_images_accept_wrapped_base64_without_changing_case_sensitive_data() {
+        let html = concat!(
+            r#"<img src="DATA:IMAGE/PNG;BASE64,YW&#13;&#10; Jj&#9;ZA==">"#,
+            r#"<img src="data:image/svg+xml;BASE64,PHN2 Zy8+">"#,
+            r#"<img src="DATA:IMAGE/SVG+XML;utf8,%3Csvg viewBox='0 0 1 2'/%3E">"#,
+            r#"<img src="https://example.com/Foo.png?Key=VaLue">"#,
+        );
+        let urls: Vec<_> = html_to_blocks(html).into_iter().filter_map(|b| match b.kind {
+            super::BlockKind::Image { src, .. } => Some(src), _ => None,
+        }).collect();
+        assert_eq!(urls, ["data:image/png;base64,YWJjZA==", "data:image/svg+xml;base64,PHN2Zy8+",
+            "data:image/svg+xml;utf8,%3Csvg viewBox='0 0 1 2'/%3E", "https://example.com/Foo.png?Key=VaLue"]);
+    }
+
+    #[test]
+    fn invalid_report_placeholders_yield_to_real_pictures() {
+        let html = concat!(
+            r#"<img src="data:image/png;base64,..." srcset="data:image/png;base64,YQ== 1x">"#,
+            r#"<img src="blob:x" data-src="data:image/png;base64,Y" data-original="data:image/png;base64,Yg">"#,
+            r#"<picture><source srcset="data:image/png;base64,Y=Q= 2x, data:image/png;base64,Yw== 1x"><img src="blob:y"></picture>"#,
+            r#"<img src="DATA:IMAGE/PNG;BASE64,%2&#10;B%2F8%3D" srcset="//cdn/alternative 1x">"#,
+            r#"<img src="data:image/png;base64,%2E%2E%2E" srcset="//cdn/fallback 1x">"#,
+        );
+        let urls: Vec<_> = html_to_blocks(html).into_iter().filter_map(|b| match b.kind {
+            super::BlockKind::Image { src, .. } => Some(src), _ => None,
+        }).collect();
+        assert_eq!(urls, ["data:image/png;base64,YQ==", "data:image/png;base64,Yg==", "data:image/png;base64,Yw==",
+            "data:image/png;base64,+/8=", "https://cdn/fallback"]);
+    }
+
+    #[test]
+    fn clipboard_inline_responsive_images_are_last_resorts() {
+        let html = concat!(
+            r#"<picture><source srcset="data:image/png;base64,YQ== 2x"><img src="blob:one"></picture>"#,
+            r#"<img srcset="data:image/jpeg;base64,Yg== 1x, data:image/png;base64,Yw== 2x">"#,
+            r#"<img src="https://cdn/d" data-original="data:image/gif;base64,ZA==">"#,
+            r#"<img src="blob:e" srcset="data:image/gif;base64,ZQ== 3x, //cdn/e 1x">"#,
+            r#"<img src="blob:f" data-src="data:text/plain,test" data-lazy-srcset="file:///tmp/foo.png">"#,
+        );
+        let urls: Vec<_> = html_to_blocks(html).into_iter().filter_map(|b| match b.kind {
+            super::BlockKind::Image { src, .. } => Some(src), _ => None,
+        }).collect();
+        assert_eq!(urls, ["data:image/png;base64,YQ==", "data:image/png;base64,Yw==", "https://cdn/d", "https://cdn/e"]);
+    }
+
+    #[test]
+    fn report_images_do_not_promote_native_paths_or_file_alternatives() {
+        let images = html_to_blocks(r#"<img src="C:\Photos\local.png"><img src="/Users/me/photo.png">
+            <img src="blob:x" data-original="file:///tmp/local.png">
+            <img src="file:///C:/Photos/a%20b%23%2520.png?lastModify=1">"#);
+        assert_eq!(images.len(), 1);
+        assert!(matches!(&images[0].kind, super::BlockKind::Image { src, .. } if src == "file:///C:/Photos/a%20b%23%2520.png?lastModify=1"));
     }
 
     /// #607: copied from a lazy-loading page, the pictures not yet scrolled to carry a placeholder in
