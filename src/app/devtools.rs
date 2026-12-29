@@ -70,6 +70,17 @@ pub fn start(window: &mut Window, cx: &mut App) {
             // middle, looked up in a fresh frame. Not there: stop rather than click into nothing.
             let resolved;
             let (cmd, rest) = match cmd {
+                // Override only this test process's NSAppearance. Leave Quiet set to
+                // follow the system, so only the native observer can refresh the UI.
+                #[cfg(target_os = "macos")]
+                "native-appearance" => {
+                    let look = match rest.trim() {
+                        "light" => "light", "dark" => "dark", "system" => "",
+                        _ => { eprintln!("devtools: expected light, dark or system"); std::process::exit(3); }
+                    };
+                    crate::settings::apply_appearance(look);
+                    continue
+                }
                 "row" | "rrow" | "hoverrow" | "anchor" => {
                     let name = rest.trim();
                     let at = handle.update(cx, |root, window, cx| {
