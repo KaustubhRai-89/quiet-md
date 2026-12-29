@@ -928,11 +928,10 @@ impl Session {
         let old = self.target(i, a, "at")?;
         let mut new = self.new_blocks(i, a)?;
         let d = &self.docs[i];
-        for (id, b) in old.iter().zip(&mut new) {
-            if matches!(b.kind, BlockKind::Table(_)) && let Some(before) = blocks::find(&d.doc, *id) {
-                blocks::keep_cell_files(before, b, &self.top_dir(&d.top));
-            }
-        }
+        let items = blocks::items(&d.doc);
+        let mut targets = items.iter();
+        let before: Vec<_> = old.iter().filter_map(|id| targets.find(|it| it.block.id == *id).map(|it| it.block)).collect();
+        blocks::keep_files(&before, &mut new, &self.top_dir(&d.top));
         let ids: Vec<BlockId> = new.iter().map(|b| b.id).collect();
         self.edit(i, |core| { core.insert_blocks_at(new, old[0], DropPlace::Before); for id in &old { core.delete_block(*id); } Ok(()) })?;
         Ok(json!({ "path": self.docs[i].path, "replaced": old.len(), "inserted": self.refs(i, &ids) }))

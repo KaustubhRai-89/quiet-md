@@ -194,9 +194,67 @@ pub fn from_markdown(md: &str) -> Vec<Block> {
     fdl_core::api::convert::paste::markdown_to_blocks(md, off)
 }
 
+/// Only links emitted by the replaced range can become attachments. Match the
+/// rendered label and marks, including the URL, so edits to surrounding prose
+/// and added paragraphs don't break the match. Consume each occurrence once.
+pub fn keep_files(old: &[&Block], new: &mut [Block], root: &std::path::Path) {
+    use std::collections::{HashMap, VecDeque};
+    enum Original { Card(Box<BlockKind>), Inline(RichText), Link }
+    // The same file can be both a card and part of a sentence. Deleting one
+    // must not consume the other occurrence.
+    type Links = HashMap<(String, Marks, bool), VecDeque<Original>>;
+    fn standalone(b: &Block, len: usize) -> bool {
+        b.kind == BlockKind::Text && len == b.text.len() && b.children.is_empty()
+    }
+    fn collect(b: &Block, root: &std::path::Path, links: &mut Links) {
+        let remember = |links: &mut Links, block: &Block, whole: bool, original| {
+            let md = fdl_core::api::convert::markdown::clipboard(None, std::slice::from_ref(block), root, None);
+            let text = inline_text(md.trim_end(), false);
+            if let [run] = text.runs.as_slice() && run.marks.link.is_some() {
+                links.entry((text.text, run.marks.clone(), whole)).or_default().push_back(original);
+            }
+        };
+        if let BlockKind::File(f) = &b.kind && !f.src.is_empty() {
+            remember(links, b, true, Original::Card(Box::new(b.kind.clone())));
+        }
+        for (r, m) in b.text.spans() {
+            if let Some(InlineKind::File(f)) = m.inline.as_ref().map(|o| &o.kind) && !f.src.is_empty() {
+                let whole = standalone(b, r.len());
+                let part = Block::new(BlockKind::Text, b.text.slice(r));
+                remember(links, &part, whole, Original::Inline(part.text.clone()));
+            } else if m.link.is_some() {
+                let whole = standalone(b, r.len());
+                links.entry((b.text.text[r].to_owned(), m.clone(), whole)).or_default().push_back(Original::Link);
+            }
+        }
+        for child in &b.children { collect(child, root, links); }
+    }
+    fn restore(b: &mut Block, links: &mut Links) {
+        let mut edits = vec![];
+        for (r, m) in b.text.spans() {
+            if m.link.is_none() { continue }
+            let key = (b.text.text[r.clone()].to_owned(), m.clone(), standalone(b, r.len()));
+            match links.get_mut(&key).and_then(VecDeque::pop_front) {
+                Some(Original::Card(kind)) => {
+                    b.kind = *kind;
+                    edits.push((r, RichText::default()));
+                }
+                Some(Original::Inline(text)) => edits.push((r, text)),
+                _ => {}
+            }
+        }
+        for (r, text) in edits.into_iter().rev() { b.text.replace(r, &text); }
+        for child in &mut b.children { restore(child, links); }
+    }
+    let mut links = Links::new();
+    for b in old { collect(b, root, &mut links); }
+    for (before, after) in old.iter().zip(new.iter_mut()) { keep_cell_files(before, after, root); }
+    if !links.is_empty() { for b in new { restore(b, &mut links); } }
+}
+
 /// Markdown has no separate file-card syntax. Only restore a card for the very same
 /// link in the original cell; never infer an attachment from an arbitrary pasted URL.
-pub fn keep_cell_files(old: &Block, new: &mut Block, root: &std::path::Path) {
+fn keep_cell_files(old: &Block, new: &mut Block, root: &std::path::Path) {
     let (BlockKind::Table(before), BlockKind::Table(after)) = (&old.kind, &mut new.kind) else { return };
     for (row, dest) in before.rows.iter().zip(&mut after.rows) {
         for (cell, target) in row.iter().zip(dest) {
