@@ -1290,7 +1290,7 @@ fn table(n: &Handle, ctx: &Ctx) -> Option<Block> {
     }
     let head = trs.iter().take_while(|(_, h)| *h).count();
     let header_rows = if head > 0 { head } else { usize::from(all_th.first().copied().unwrap_or(false)) };
-    let mut t = Table { col_widths: col_widths(n, &trs, ncols), header_rows, header_col: false, caption: None, rows, nowrap: vec![] };
+    let mut t = Table { markdown_widths: None, col_widths: col_widths(n, &trs, ncols), header_rows, header_col: false, caption: None, rows, nowrap: vec![] };
     t.repair();
     Some(Block::new(BlockKind::Table(t), RichText::default()))
 }
@@ -2422,7 +2422,7 @@ pub(crate) fn pipe_table(lines: &[&str]) -> Option<(Block, usize)> {
         })
         .collect();
     let col_widths = pipe_table_widths(&rows, ncols);
-    let mut t = Table { col_widths, header_rows: 1, header_col: false, caption: None, rows, nowrap: vec![] };
+    let mut t = Table { markdown_widths: Some(col_widths.as_slice().into()), col_widths, header_rows: 1, header_col: false, caption: None, rows, nowrap: vec![] };
     t.repair();
     Some((Block::new(BlockKind::Table(t), RichText::default()), n))
 }
@@ -2558,7 +2558,7 @@ pub(super) fn spreadsheet_table(rows: Vec<Vec<String>>, ncols: usize) -> Block {
         }).collect())
         .collect();
     let col_widths = pipe_table_widths(&rows, ncols);
-    let mut t = Table { col_widths, header_rows: 0, header_col: false, caption: None, rows, nowrap: vec![] };
+    let mut t = Table { markdown_widths: Some(col_widths.as_slice().into()), col_widths, header_rows: 0, header_col: false, caption: None, rows, nowrap: vec![] };
     t.repair();
     Block::new(BlockKind::Table(t), RichText::default())
 }

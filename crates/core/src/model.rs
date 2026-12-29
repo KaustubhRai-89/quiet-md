@@ -449,6 +449,11 @@ impl TableCell {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Table {
+    /// Initial pipe-table widths, shared by undo snapshots. Editing the cell
+    /// text must not turn an automatic grid into a manually sized one (#1021).
+    /// An empty snapshot marks explicitly saved widths, even if they now fit the text.
+    /// Transient: Markdown derives these on load, DocxXML has its own widths.
+    pub markdown_widths: Option<std::sync::Arc<[f32]>>,
     pub col_widths: Vec<f32>,
     pub header_rows: usize,
     /// The first column is a header column (标题列).
@@ -491,7 +496,9 @@ impl Table {
     /// it sits in (as Feishu's do), following the page width; sizing a column fixes the others at
     /// the widths they were drawn with (`Core::table_set_width`).
     pub fn fits(&self) -> bool {
+        // A manual Markdown resize or distribution can land on 100pt too.
         !self.col_widths.is_empty() && self.col_widths.iter().all(|w| *w == Self::DEFAULT_WIDTH)
+            && self.markdown_widths.as_deref().is_none_or(|initial| initial == self.col_widths.as_slice())
     }
 
     /// The widths the table is drawn with in a text column `avail` wide: a fitting table's columns
@@ -618,6 +625,15 @@ impl Table {
         self.put_cells(nrows, cells);
     }
 
+    // Rearranging columns is not a manual resize. Carry the automatic
+    // baseline through the same edit, but never adopt a user's fixed widths.
+    fn reshape_widths(&mut self, edit: impl FnOnce(&mut Vec<f32>)) {
+        let automatic = self.markdown_widths.as_deref() == Some(self.col_widths.as_slice());
+        edit(&mut self.col_widths);
+        if automatic { self.markdown_widths = Some(self.col_widths.as_slice().into()); }
+        else if self.markdown_widths.is_some() { self.markdown_widths = Some(Default::default()); }
+    }
+
     /// A new empty column before column `at` (default width).
     pub fn insert_col(&mut self, at: usize) {
         let at = at.min(self.col_widths.len());
@@ -627,7 +643,7 @@ impl Table {
             (r, left, rs, end - left, cell)
         });
         let cells = cells.collect();
-        self.col_widths.insert(at, Self::DEFAULT_WIDTH);
+        self.reshape_widths(|w| w.insert(at, Self::DEFAULT_WIDTH));
         if !self.nowrap.is_empty() { self.nowrap.insert(at.min(self.nowrap.len()), false); }
         self.put_cells(nrows, cells);
     }
@@ -661,7 +677,7 @@ impl Table {
             (r, left, rs, end.saturating_sub(left), cell)
         });
         let cells = cells.collect();
-        self.col_widths.drain(a..b);
+        self.reshape_widths(|w| { w.drain(a..b); });
         if !self.nowrap.is_empty() { self.nowrap.drain(a.min(self.nowrap.len())..b.min(self.nowrap.len())); }
         self.put_cells(nrows, cells);
     }
@@ -677,7 +693,7 @@ impl Table {
 
     pub fn move_cols(&mut self, range: std::ops::Range<usize>, to: usize) {
         let order = reordered(self.col_widths.len(), range, to);
-        self.col_widths = order.iter().map(|&i| self.col_widths[i]).collect();
+        self.reshape_widths(|w| *w = order.iter().map(|&i| w[i]).collect());
         if !self.nowrap.is_empty() { self.nowrap.resize(order.len(), false); self.nowrap = order.iter().map(|&i| self.nowrap[i]).collect(); }
         for row in &mut self.rows {
             *row = permute(std::mem::take(row), &order);
@@ -1548,7 +1564,7 @@ mod tests {
         let rows = (0..nr)
             .map(|r| (0..nc).map(|c| TableCell { blocks: vec![Block::text(&format!("{r}{c}"))], ..TableCell::empty() }).collect())
             .collect();
-        Table { col_widths: vec![100.; nc], header_rows: 0, header_col: false, caption: None, rows, nowrap: vec![] }
+        Table { markdown_widths: None, col_widths: vec![100.; nc], header_rows: 0, header_col: false, caption: None, rows, nowrap: vec![] }
     }
 
     fn text(t: &Table, r: usize, c: usize) -> String {
