@@ -1502,3 +1502,41 @@ fn compact_skill_tracks_search_and_section_syntax() {
         assert!(brief.lines().any(|l| Some(l) == help.lines().next()), "{cmd}");
     }
 }
+
+#[test]
+fn replace_preserves_standalone_and_inline_files() {
+    let lib = library(&[]);
+    let xml = r#"<title>Trip</title><h2>Papers</h2><p>Bring this:</p><source path="f.pdf" name="Ticket.pdf"/><p>A copy <source path="f.pdf" name="Ticket.pdf"/> is here.</p>"#;
+    let file = lib.parent().unwrap().join("Trip.xml");
+    std::fs::write(&file, xml).unwrap();
+    ok(&lib, &["import", file.to_str().unwrap()]);
+    let md = ok(&lib, &["read", "Trip#1", "--section"]);
+    let edit = md.replace("Bring", "New paragraph\n\nTake").replace("A copy", "一份");
+    ok(&lib, &["replace", "Trip#1", "--section", "--md", &edit]);
+    let saved = ok(&lib, &["read", "Trip", "--as", "xml"]);
+    assert_eq!(saved.matches("<source ").count(), 2, "{saved}");
+    assert!(saved.contains("Take this:") && saved.contains("<p>一份 <source ") && !saved.contains("<a href"), "{saved}");
+    let without_card = edit.split("\n\n").filter(|line| !line.starts_with("[Ticket.pdf]")).collect::<Vec<_>>().join("\n\n");
+    ok(&lib, &["replace", "Trip#1", "--section", "--md", &without_card]);
+    let saved = ok(&lib, &["read", "Trip", "--as", "xml"]);
+    assert_eq!(saved.matches("<source ").count(), 1, "{saved}");
+    assert!(saved.contains("<p>一份 <source "), "{saved}");
+    let changed = without_card.replace("f.pdf)", "other.pdf)");
+    ok(&lib, &["replace", "Trip#1", "--section", "--md", &changed]);
+    let saved = ok(&lib, &["read", "Trip", "--as", "xml"]);
+    assert!(!saved.contains("<source ") && saved.matches("other.pdf").count() == 1, "{saved}");
+}
+
+#[test]
+fn replace_preserves_inline_files_beside_matching_links() {
+    let lib = library(&[]);
+    let file = lib.parent().unwrap().join("Manual.xml");
+    let xml = format!(r#"<title>Manual</title><p><a href="{}">Plan</a> then <source path="plan.pdf" name="Plan"/> and <source path="map.pdf" name="Map"/>.</p>"#, lib.join("plan.pdf").to_string_lossy().replace('\\', "/"));
+    std::fs::write(&file, xml).unwrap();
+    ok(&lib, &["import", file.to_str().unwrap()]);
+    let md = ok(&lib, &["read", "Manual#1"]);
+    ok(&lib, &["replace", "Manual#1", "--md", &md.replace("then", "再看")]);
+    let saved = ok(&lib, &["read", "Manual", "--as", "xml"]);
+    assert!(saved.contains(">Plan</a> 再看 <source ") && saved.contains(" and <source "), "{saved}");
+    assert_eq!(saved.matches("<source ").count(), 2, "{saved}");
+}
