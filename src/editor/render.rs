@@ -2199,7 +2199,8 @@ impl Editor {
         self.cm.end.set(None);
         self.rendered_top.set(None);
         self.tables.geo.borrow_mut().clear();
-        self.tables.page = (self.list.logical_scroll_top(), f32::from(self.list.viewport_bounds().size.height).max(f32::from(window.viewport_size().height)));
+        let page_top = self.list.logical_scroll_top();
+        self.tables.page = (page_top, f32::from(self.list.viewport_bounds().size.height).max(f32::from(window.viewport_size().height)));
         self.tables.row_top.set(None);
         self.tables.stuck.borrow_mut().clear();
         self.img.boxes.borrow_mut().clear();
@@ -2464,7 +2465,15 @@ impl Editor {
             .text_color(Theme::text())
             .on_mouse_move(cx.listener(Self::on_hover_move))
             .on_modifiers_changed(cx.listener(|ed, ev: &ModifiersChangedEvent, _, cx| ed.link_modifiers(&ev.modifiers, cx)))
-            .on_scroll(cx.listener(|ed, _: &ScrollEvent, _, _| ed.wheel_stops_glide()))
+            .on_scroll(cx.listener(move |ed, _: &ScrollEvent, _, _| {
+                ed.wheel_stops_glide();
+                // The list has scrolled under a stationary pointer. Its next draw must
+                // not carry the old row's handle along. Leave nested scrolls alone.
+                if ed.hover.is_some() && !ed.dragging && ed.block_drag.is_none() && ed.menu.is_none()
+                    && ed.list.logical_scroll_top() != page_top {
+                    ed.hover = None;
+                }
+            }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|ed, ev: &MouseUpEvent, window, cx| {
