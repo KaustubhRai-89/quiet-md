@@ -356,8 +356,8 @@ pub struct Store {
     /// Library images and attachments copied beside each 本机文件 this
     /// session, so autosaves reuse the copy instead of making another.
     copied: std::cell::RefCell<HashMap<String, HashMap<PathBuf, String>>>,
-    /// What big Markdown pages opened read as (`ReadsAs`), filled in on other threads.
-    reads_as: std::sync::Arc<std::sync::Mutex<HashMap<String, ReadsAs>>>,
+    /// What Markdown pages opened read as (`ReadsAs`), filled in on other threads.
+    reads_as: std::cell::RefCell<HashMap<String, std::sync::Arc<std::sync::OnceLock<ReadsAs>>>>,
     /// 评论 of each Markdown page as last read from every device's sidecar
     /// (`comment_sidecar::Sidecar`), what this device's next file is stamped against.
     comment_seen: std::cell::RefCell<HashMap<String, crate::comment_sidecar::Sidecar>>,
@@ -2551,7 +2551,7 @@ impl Store {
     /// `ReadsAs` of Markdown page `id`, read as `disk` and opened as `doc`, for another thread to
     /// work out; None where its file is written otherwise (outside the library, a flat library).
     #[cfg_attr(target_family = "wasm", allow(dead_code))]
-    pub(crate) fn reads_as_job(&self, id: &str, disk: &str, doc: &Document) -> Option<impl FnOnce() + Send + 'static> {
+    pub(crate) fn reads_as_job(&self, id: &str, disk: &str, doc: &Document) -> Option<impl FnOnce() + Send + 'static + use<>> {
         let m = self.index.get(id)?;
         if !self.is_markdown(id) || self.flat || m.local() || self.base(id).is_some() { return None }
         let mut links = HashSet::new();
@@ -2559,28 +2559,32 @@ impl Store {
         let links: Vec<String> = links.into_iter().collect();
         let mentions = self.mention_paths(id, &links);
         let copied = self.copied.borrow().get(id).cloned();
-        let (doc, disk, top, file, slot, id) = (doc.clone(), disk.to_string(), self.top_dir.clone(), self.path(id), self.reads_as.clone(), id.to_string());
+        // Each open owns its result. A late worker cannot populate a closed or reopened page.
+        let slot = std::sync::Arc::new(std::sync::OnceLock::new());
+        self.reads_as.borrow_mut().insert(id.to_owned(), slot.clone());
+        let (doc, disk, top, file) = (doc.clone(), disk.to_string(), self.top_dir.clone(), self.path(id));
         Some(move || {
+            if std::sync::Arc::strong_count(&slot) == 1 { return }
             let mention = |to: &str| mentions.get(to).cloned();
             let (text, files) = markdown_text(&doc, Some(&disk), &MdWrite { relocating: false, top: &top, file: &file, base: None, name: None, copied: copied.as_ref(), mentions: Some(&mention) });
             // (pictures to copy beside it: the window's save does that)
             if !files.is_empty() { return }
             let r = ReadsAs { disk: text_hash(&disk), text: std::sync::Arc::new(text), links, mentions, copied };
-            if let Ok(mut s) = slot.lock() { s.insert(id, r); }
+            let _ = slot.set(r);
         })
     }
 
     /// What `id`'s file, read as `disk`, is as this library writes it, while that still holds (`ReadsAs`).
     pub(super) fn reads_as(&self, id: &str, disk: &str) -> Option<std::sync::Arc<String>> {
-        let mut s = self.reads_as.lock().ok()?;
-        let r = s.get(id)?;
+        let mut s = self.reads_as.borrow_mut();
+        let r = s.get(id)?.get()?;
         if r.disk == text_hash(disk) && r.copied.as_ref() == self.copied.borrow().get(id) && r.mentions == self.mention_paths(id, &r.links) { return Some(r.text.clone()) }
         s.remove(id);
         None
     }
 
     /// The file is written: what it read as no longer is.
-    pub(super) fn reads_as_gone(&self, id: &str) { if let Ok(mut s) = self.reads_as.lock() { s.remove(id); } }
+    pub(super) fn reads_as_gone(&self, id: &str) { self.reads_as.borrow_mut().remove(id); }
 
     /// The libraries page `id` names its pictures from, innermost first: this one's top and every
     /// folder above the page holding a library of its own (`.quiet/`). One top-level folder nested
@@ -2588,15 +2592,16 @@ impl Store {
     /// same way through either (the innermost library that has the file). Just this one's top
     /// when nothing nests.
     fn library_tops(&self, id: &str) -> Vec<PathBuf> {
+        if self.flat || self.index.get(id).is_none_or(|m| m.local()) { return vec![self.top_dir.clone()] }
+        Self::library_tops_at(&self.top_dir, &self.path(id))
+    }
+
+    fn library_tops_at(root: &Path, file: &Path) -> Vec<PathBuf> {
         let mut out = vec![];
-        if !self.flat && self.index.get(id).is_some_and(|m| !m.local()) {
-            let mut dir = self.path(id).parent().map(Path::to_path_buf);
-            while let Some(d) = dir {
-                if d == self.top_dir || d.join(INTERNAL).join("format.json").fs_is_file() { out.push(d.clone()); }
-                dir = d.parent().map(Path::to_path_buf);
-            }
+        for dir in file.ancestors().skip(1) {
+            if dir == root || dir.join(INTERNAL).join("format.json").fs_is_file() { out.push(dir.to_path_buf()); }
         }
-        if !out.contains(&self.top_dir) { out.insert(0, self.top_dir.clone()); }
+        if !out.iter().any(|d| d == root) { out.insert(0, root.to_path_buf()); }
         out
     }
 
@@ -2676,6 +2681,7 @@ fn portable_sources_in(tops: &[PathBuf], doc: &Document) -> Option<Document> {
 
 /// What a Markdown page's editor holds that its text can't: column widths, cells kept on one line,
 /// merged cells, folded headings, code set to wrap and code blocks' names. They go in its `Meta`.
+#[derive(Clone)]
 pub(super) struct MarkdownMeta { widths: Vec<Vec<f32>>, nowrap: Vec<Vec<bool>>, merges: (Vec<Vec<[u32; 4]>>, Vec<u32>), folds: Vec<String>, wraps: (Vec<String>, Vec<String>), captions: Vec<(String, String)> }
 
 impl MarkdownMeta {
@@ -3788,6 +3794,19 @@ impl Store {
         Ok(doc)
     }
 
+    /// On the desktop, prepare the Markdown comparison while the user reads the page.
+    /// No extra work for background index reads, shared editors or large streamed pages.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn load_for_autosave(&self, id: &str, shared: bool, schedule: impl FnOnce(Box<dyn FnOnce() + Send>)) -> Result<Document> {
+        let doc = self.load_for_edit(id, shared)?;
+        if !shared && self.is_markdown(id) {
+            let job = self.loaded.borrow().get(id).filter(|text| (text.len() as u64) < OFF_THREAD_BYTES)
+                .and_then(|text| self.reads_as_job(id, text, &doc));
+            if let Some(job) = job { schedule(Box::new(job)); }
+        }
+        Ok(doc)
+    }
+
     /// Accept an external revision (another program, the `quiet` CLI, an
     /// agent writing a 画板) only when the caller has a clean editor. Documents
     /// and 画板; a 数据表 follows its file its own way. An error (a file
@@ -3825,6 +3844,7 @@ impl Store {
     /// this library wrote last is kept as a version: whatever later takes its place on disk (a
     /// sync service putting an older copy back, another program) leaves it in 版本历史 (#488).
     pub fn forget_loaded(&self, id: &str) {
+        self.reads_as_gone(id);
         let base = self.loaded.borrow_mut().remove(id);
         if self.written.borrow_mut().remove(id) == Some(true) && let Some(t) = base { self.keep_version(id, &t, true, true); }
     }
@@ -4049,6 +4069,12 @@ impl Store {
         // Read without an editor's baseline too (a page renamed from the sidebar, the CLI): what it replaces is kept as a version.
         let disk = crate::vfs::read_to_string(self.path(id)).ok();
         self.write_doc_against(id, doc, disk, false)
+    }
+
+    /// A poll read these bytes off-thread. Only a completed write of this same
+    /// document at this path can bypass the normal external-change checks.
+    pub fn poll_matches_save(&self, id: &str, path: &Path, disk: &str) -> bool {
+        !self.saving(id) && self.file_path(id).as_deref() == Some(path) && self.wrote_last(id, disk)
     }
 
     /// Whether `disk` is `id`'s file as this library last wrote it (not read from elsewhere since).
@@ -4990,8 +5016,12 @@ impl Store {
     /// The folder's object store, when it has one to read (P4a).
     fn objects(&self) -> Option<crate::objects::Objects> {
         if self.flat || !crate::objects::wanted() || !self.history_base().join(crate::objects::DIR).fs_exists() { return None }
+        Some(Self::objects_at(&self.top_dir, &self.history_base()))
+    }
+
+    fn objects_at(top: &Path, quiet_dir: &Path) -> crate::objects::Objects {
         let d = device();
-        Some(crate::objects::Objects::at(&self.top_dir, &self.history_base(), &d.id, &d.label()))
+        crate::objects::Objects::at(top, quiet_dir, &d.id, &d.label())
     }
 
     /// Whether this folder records into its object store now (P4a; 设置 › 版本历史 on). The old
@@ -7125,6 +7155,27 @@ mod tests {
         let refreshed = s.refresh_external(&id).unwrap().unwrap();
         assert_eq!(refreshed.blocks[0].text.text, "saved after the editor");
         assert!(s.refresh_external(&id).unwrap().is_none());
+    }
+
+    #[test]
+    fn polling_only_accepts_identical_bytes_from_the_latest_local_save() {
+        let lib = Lib::new("poll-own-save");
+        let mut s = lib.open();
+        let id = s.create_from(&doc_with("note", "draft")).unwrap();
+        let path = s.path(&id);
+        s.load_for_edit(&id, false).unwrap();
+        s.save(&id, &doc_with("note", "first")).unwrap();
+        let first = crate::vfs::read_to_string(&path).unwrap();
+        assert!(s.poll_matches_save(&id, &path, &first));
+        assert!(!s.poll_matches_save(&id, &lib.0.join("other.xml"), &first));
+        s.save(&id, &doc_with("note", "later")).unwrap();
+        let later = crate::vfs::read_to_string(&path).unwrap();
+        assert_eq!(first.len(), later.len());
+        assert!(!s.poll_matches_save(&id, &path, &first));
+        assert!(s.poll_matches_save(&id, &path, &later));
+        crate::vfs::write(&path, &first).unwrap();
+        assert!(s.refresh_external(&id).unwrap().is_some());
+        assert!(!s.poll_matches_save(&id, &path, &first));
     }
 
     /// #497: a change on disk the editor never took in (made before or
