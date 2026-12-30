@@ -28,6 +28,11 @@ impl Workspace {
         if self.reading() == reading {
             return;
         }
+        // Ctrl+Alt+V bypasses the editor action guard. Never flush the primary
+        // caret's temporary preedit along with an earlier unsaved change.
+        if reading && let Some(ed) = &self.editor {
+            ed.update(cx, |e, cx| if e.restore_multi_ime() { cx.notify(); });
+        }
         // The snapshot reading mode keeps must be what is on disk.
         if !self.save_before(cx, move |w, window, cx| w.set_mode(reading, window, cx)) {
             return;

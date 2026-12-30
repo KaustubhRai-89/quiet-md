@@ -4388,6 +4388,8 @@ impl EntityInputHandler for Editor {
     }
 
     fn replace_text_in_range(&mut self, range: Option<Range<usize>>, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // A platform input handler can outlive the mode switch until the next frame.
+        if self.read_only { return }
         self.pointer_hidden = true;
         if self.core.in_block_mode() || self.menu_holds_keys() {
             return;
@@ -4421,6 +4423,7 @@ impl EntityInputHandler for Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only { return }
         self.pointer_hidden = true;
         if self.core.in_block_mode() {
             return;
