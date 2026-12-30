@@ -4490,7 +4490,74 @@ mod tests {
         assert_eq!(parse_file("```rust\nx\n```\n", "", None).blocks[0].kind, BlockKind::Code { lang: "Rust".into(), caption: None, wrap: false, show_code: false, raw: false, lines: true });
     }
 
+    #[test]
+    fn table_rewrites_keep_backslashes_before_literal_fullwidth_pipes() {
+        let src = r"| Title | Code | Last |
+| --- | --- | --- |
+| 甲\｜乙 | `C:\｜资料` | 3 |
+| x\|y | `a\|b` | 4 |
+";
+        let out = preserved(src, |d| {
+            let BlockKind::Table(t) = &mut d.blocks[0].kind else { unreachable!() };
+            t.rows[0][0].blocks[0].text.push("!", Default::default());
+        });
+        assert!(out.contains("Title!"), "{out}");
+        for md in [src, &out] {
+            let doc = parse_file(md, "", None);
+            let BlockKind::Table(t) = &doc.blocks[0].kind else { unreachable!() };
+            for (i, want) in [[r"甲\｜乙", r"C:\｜资料", "3"], ["x|y", "a|b", "4"]].iter().enumerate() {
+                let row = &t.rows[i+1];
+                assert_eq!(row.len(), 3);
+                for (cell, value) in row.iter().zip(want) { assert_eq!(cell.blocks[0].text.text, *value, "{md}"); }
+                assert!(row[1].blocks[0].text.runs.iter().any(|r| r.marks.code));
+            }
+        }
+    }
+
+    #[test]
+    fn fullwidth_tables_only_unquote_their_own_separator_in_code() {
+        let src = r"｜甲｜乙｜
+｜－｜－｜
+｜`a\|b`｜`c\｜d`｜
+";
+        let doc = parse_file(src, "", None);
+        let out = write_file(&doc, "", None);
+        for md in [src, &out] {
+            let doc = parse_file(md, "", None);
+            let BlockKind::Table(t) = &doc.blocks[0].kind else { unreachable!() };
+            assert_eq!(t.rows[1][0].blocks[0].text.text, r"a\|b", "{md}");
+            assert_eq!(t.rows[1][1].blocks[0].text.text, "c｜d", "{md}");
+        }
+    }
+
     /// Found by the format fuzzer: spaces around a table cell's words were lost on reading.
+    #[test]
+    fn table_rewrites_keep_authored_unicode_spaces() {
+        let aligned = parse_file("｜一｜二｜\n｜　：－：　｜　－：　｜\n｜甲｜乙｜\n", "", None);
+        let BlockKind::Table(t) = &aligned.blocks[0].kind else { panic!() };
+        assert_eq!(t.rows[1][0].blocks[0].align, Align::Center);
+        assert_eq!(t.rows[1][1].blocks[0].align, Align::Right);
+        for pad in ["　", "\u{a0}", "\u{202f}", "\u{2009}"] {
+            for (pipe, edges) in [("|", true), ("｜", true), ("|", false)] {
+                let edge = if edges { pipe } else { "" };
+                let src = format!("{edge} A {pipe} B {pipe} C {edge}\n{edge} --- {pipe} --- {pipe} --- {edge}\n{edge} {pad}甲 {pipe}\t{pad}\t{pipe} 乙{pad} {edge}\n");
+                let doc = parse_file(&src, "", None);
+                let check = |d: &Document| {
+                    let BlockKind::Table(t) = &d.blocks[0].kind else { panic!("{src:?}") };
+                    let cells: Vec<_> = t.rows[1].iter().map(|c| c.blocks[0].text.text.as_str()).collect();
+                    assert_eq!(cells, [format!("{pad}甲"), pad.to_owned(), format!("乙{pad}")], "{src:?}");
+                };
+                check(&doc);
+                let out = preserved(&src, |d| {
+                    let BlockKind::Table(t) = &mut d.blocks[0].kind else { unreachable!() };
+                    t.rows[0][0].blocks[0].text.push("改", Default::default());
+                });
+                assert!(out.contains("A改"));
+                check(&parse_file(&out, "", None));
+            }
+        }
+    }
+
     #[test]
     fn spaces_around_a_cells_words_stay() {
         let doc = crate::docxml::parse("<title></title><table><tbody><tr><td><p> </p></td><td><h4>\u{a0}</h4></td><td><p> x  y </p></td></tr></tbody></table>").unwrap();

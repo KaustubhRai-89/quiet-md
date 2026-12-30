@@ -2544,22 +2544,26 @@ fn quote_line(s: &str) -> Option<&str> {
 
 /// A row's cells, split at `delim` (the pipe its table is drawn with).
 fn table_cells(line: &str, delim: char) -> Vec<String> {
-    let t = line.trim();
-    let t = t.strip_prefix(delim).unwrap_or(t);
-    let t = t.strip_suffix(delim).filter(|x| !x.ends_with('\\')).unwrap_or(t);
+    // Only spaces and tabs pad cell contents. Preserve authored nonbreaking
+    // and ideographic spaces, even when they are the entire cell (#846).
+    let cell = |s: &str| s.trim_matches([' ', '\t']).to_owned();
+    let t = line.trim_start().strip_prefix(delim).unwrap_or(line);
+    let t = t.trim_end().strip_suffix(delim).filter(|x| !x.ends_with('\\')).unwrap_or(t);
     let mut cells = vec![];
     let mut cur = String::new();
     let mut chars = t.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
-            '\\' if chars.peek() == Some(&'|') || chars.peek() == Some(&'\u{ff5c}') => {
+            // Only unquote this table's separator. A backslash before the
+            // other pipe belongs to the cell, including inside code spans.
+            '\\' if chars.peek() == Some(&delim) => {
                 cur.push(chars.next().unwrap());
             }
-            c if c == delim => cells.push(std::mem::take(&mut cur).trim().to_string()),
+            c if c == delim => { cells.push(cell(&cur)); cur.clear(); }
             _ => cur.push(c),
         }
     }
-    cells.push(cur.trim().to_string());
+    cells.push(cell(&cur));
     cells
 }
 
@@ -2575,7 +2579,7 @@ pub(crate) fn pipe_table(lines: &[&str]) -> Option<(Block, usize)> {
     }
     let seps = table_cells(sep, delim);
     let ok = |c: &String| {
-        let c = c.trim_matches([':', '\u{ff1a}']);
+        let c = c.trim().trim_matches([':', '\u{ff1a}']);
         !c.is_empty() && c.chars().all(|x| x == '-' || x == '\u{ff0d}')
     };
     if !seps.iter().all(ok) || !sep.contains(['-', '\u{ff0d}']) {
@@ -2588,6 +2592,7 @@ pub(crate) fn pipe_table(lines: &[&str]) -> Option<(Block, usize)> {
     }
     let aligns: Vec<Align> = seps
         .iter()
+        .map(|c| c.trim())
         .map(|c| match (c.starts_with([':', '\u{ff1a}']), c.ends_with([':', '\u{ff1a}'])) {
             (true, true) => Align::Center,
             (false, true) => Align::Right,
