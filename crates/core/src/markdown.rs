@@ -2375,6 +2375,7 @@ fn table(t: &Table, writer: &mut Writer<'_>) -> String {
         let head = t.rows.first().and_then(of).unwrap_or_default();
         let a = [Align::Left, Align::Center, Align::Right].into_iter().fold(head, |best, a| if n(a) > n(best) { a } else { best });
         match a {
+            Align::Left if t.rows.iter().any(|r| r.get(c).is_some_and(|x| x.explicit_left)) => " :--- |",
             Align::Left => " --- |",
             Align::Center => " :---: |",
             Align::Right => " ---: |",
@@ -4922,11 +4923,27 @@ mod tests {
         // Column alignment reads back from the delimiter row.
         let src = "| a | b | c |\n| :--- | :---: | ---: |\n| 1 | 2 | 3 |";
         let doc = parse_file(src, "t", None);
-        assert_eq!(write_file(&doc, "", None).trim_end(), "| a | b | c |\n| --- | :---: | ---: |\n| 1 | 2 | 3 |");
+        assert_eq!(write_file(&doc, "", None).trim_end(), src);
+        let BlockKind::Table(t) = &doc.blocks[0].kind else { unreachable!() };
+        assert!(t.rows.iter().all(|row| row[0].explicit_left && !row[1].explicit_left && !row[2].explicit_left));
     }
 
     /// 两端对齐的表格列在 Markdown 里没有写法：列回退为 `---`，
     /// 转换为 Markdown 时记一条 Loss::Align。
+    #[test]
+    fn table_theme_keeps_explicit_left_distinct_from_inherited_alignment() {
+        let src = "| A | B | C | D |\n| :--- | --- | :---: | ---: |\n| a | b | c | d |\n";
+        let doc = parse_file(src, "t", None);
+        let BlockKind::Table(t) = &doc.blocks[0].kind else { unreachable!() };
+        for row in &t.rows {
+            assert!(row[0].explicit_left);
+            assert!(!row[1].explicit_left);
+            assert_eq!(row[2].blocks[0].align, Align::Center);
+            assert_eq!(row[3].blocks[0].align, Align::Right);
+        }
+        assert_eq!(write_file(&doc, "", None), src);
+    }
+
     #[test]
     fn justified_table_cells_lose_their_alignment() {
         let cell = |s: &str, align: Align| {

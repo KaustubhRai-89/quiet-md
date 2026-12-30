@@ -324,6 +324,8 @@ pub(super) struct Env {
     pub depth: usize,
     /// Inside a table cell (14/22 text, no handles).
     pub cell: bool,
+    pub header_cell: bool,
+    pub explicit_left: bool,
     /// Text color override from a quote or callout.
     pub color: Option<Hsla>,
     /// Inside a callout: its children show no handle of their own; hovering
@@ -550,6 +552,8 @@ impl R<'_> {
         let st = theme::style();
         let mut spec = TextSpec::body();
         if env.cell {
+            let cell = if env.header_cell { st.table.header } else { st.table.body };
+            if let Some(weight) = cell.weight { spec.weight = FontWeight(weight); }
             // (at the page's size in a 卡片笔记 too: the columns' widths are the file's, measured for that)
             (spec.size, spec.line_height) = crate::themes::with_card_text(None, || (theme::doc_len(st.num("table.size")), theme::doc_len(st.num("table.line-height"))));
         }
@@ -852,7 +856,7 @@ impl R<'_> {
         if !env.cell && self.ed.toc_shown(b, self.focused) { return self.toc(b, spec.size, spec.line_height, cx) }
         let placeholder = self.block_placeholder(b, env);
         let (lh, size, weight) = (spec.line_height, spec.size, spec.weight);
-        let align = if b.align == Align::Justify && (env.cell || matches!(b.kind, BlockKind::Heading { .. })) { Align::Left } else { b.align };
+        let align = env.alignment(b);
         let mut el = self.text_el(b.id, &b.text, spec, align, placeholder);
         el.spec.first_line_indent = !env.cell && !env.quote && !env.in_callout && env.depth == 0 && self.ed.source_index.is_none() && crate::themes::indent_body(b);
         // A doc whose only block is empty shows the "first-line placeholder"
@@ -1487,7 +1491,18 @@ impl Editor {
     }
 }
 
-pub(super) const TOP: Env = Env { depth: 0, cell: false, color: None, in_callout: false, root: true, column: false, row: false, quote: false, width: 0., nowrap: false };
+impl Env {
+    fn alignment(self, b: &Block) -> Align {
+        if self.cell && !self.explicit_left && b.align == Align::Left {
+            let st = theme::style();
+            let cell = if self.header_cell { st.table.header } else { st.table.body };
+            if let Some(a) = cell.align { return a }
+        }
+        if b.align == Align::Justify && (self.cell || matches!(b.kind, BlockKind::Heading { .. })) { Align::Left } else { b.align }
+    }
+}
+
+pub(super) const TOP: Env = Env { depth: 0, cell: false, header_cell: false, explicit_left: false, color: None, in_callout: false, root: true, column: false, row: false, quote: false, width: 0., nowrap: false };
 
 impl Editor {
     /// Rebuilds the list items from the document and tells the list which of
@@ -2691,6 +2706,8 @@ fn spec_for_feishu(&self, b: &Block, env: Env) -> TextSpec {
         let st = theme::style();
         let mut spec = TextSpec::body();
         if env.cell {
+            let cell = if env.header_cell { st.table.header } else { st.table.body };
+            if let Some(weight) = cell.weight { spec.weight = FontWeight(weight); }
             // (at the page's size in a 卡片笔记 too: the columns' widths are the file's, measured for that)
             (spec.size, spec.line_height) = crate::themes::with_card_text(None, || (theme::doc_len(st.num("table.size")), theme::doc_len(st.num("table.line-height"))));
         }
@@ -2906,7 +2923,7 @@ fn text_block_feishu(&self, b: &Block, env: Env, cx: &mut Context<Editor>) -> An
         if !env.cell && self.ed.toc_shown(b, self.focused) { return self.toc(b, spec.size, spec.line_height, cx) }
         let placeholder = self.block_placeholder(b, env);
         let (lh, size, weight) = (spec.line_height, spec.size, spec.weight);
-        let align = if b.align == Align::Justify && (env.cell || matches!(b.kind, BlockKind::Heading { .. })) { Align::Left } else { b.align };
+        let align = env.alignment(b);
         let mut el = self.text_el(b.id, &b.text, spec, align, placeholder);
         el.spec.first_line_indent = !env.cell && !env.quote && !env.in_callout && env.depth == 0 && self.ed.source_index.is_none() && crate::themes::indent_body(b);
         // A doc whose only block is empty shows the "first-line placeholder"

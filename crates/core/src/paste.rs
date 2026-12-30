@@ -2616,7 +2616,7 @@ pub(crate) fn pipe_table(lines: &[&str]) -> Option<(Block, usize)> {
                     let mut blocks = cell_blocks(r.get(c).map_or("", String::as_str));
                     // Images carry their own alignment, independent of the text column.
                     for b in &mut blocks { if !matches!(b.kind, BlockKind::Image { .. }) { b.align = aligns[c]; } }
-                    TableCell { blocks, ..TableCell::empty() }
+                    TableCell { blocks, explicit_left: aligns[c] == Align::Left && seps[c].trim().starts_with([':', '：']), ..TableCell::empty() }
                 })
                 .collect()
         })

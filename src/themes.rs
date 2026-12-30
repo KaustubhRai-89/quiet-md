@@ -207,15 +207,61 @@ fn canon_sel(s: &str) -> String {
         "input[type=checkbox]" | "input[type=\"checkbox\"]" | ".todo" => ".task".into(),
         "input[type=checkbox]:checked" | "input[type=\"checkbox\"]:checked" | ".todo:checked" | ".task.checked" => ".task:checked".into(),
         ".todo-done" | ".task.done" => ".task-done".into(),
-        "td" | "th, td" => "table".into(),
         _ => s,
     }
 }
 
 // ---- a parsed theme
 
+#[derive(Default, Clone, Copy)]
+pub struct CellStyle {
+    pub weight: Option<f32>,
+    pub align: Option<crate::model::Align>,
+    pub vertical: Option<&'static str>,
+}
+
+#[derive(Default)]
+pub struct TableStyle {
+    pub header: CellStyle,
+    pub body: CellStyle,
+    pub fill: bool,
+    pub equal: bool,
+    pub left_auto: bool,
+    pub right_auto: bool,
+}
+
+impl TableStyle {
+    fn declaration(&mut self, selector: &str, property: &str, value: &str) -> bool {
+        let v = value.trim();
+        if selector == "table" {
+            match (property, v) {
+                ("table-layout", "auto" | "fixed") => self.equal = v == "fixed",
+                ("width", "100%" | "auto") => self.fill = v == "100%",
+                ("margin-left", "auto" | "0" | "0px") => self.left_auto = v == "auto",
+                ("margin-right", "auto" | "0" | "0px") => self.right_auto = v == "auto",
+                _ => return false,
+            }
+            return true
+        }
+        let cell = match selector { "th" => &mut self.header, "td" => &mut self.body, _ => return false };
+        use crate::model::Align;
+        match property {
+            "font-weight" => if let Some(w) = parse_weight(v) { cell.weight = Some(w) } else { return false },
+            "text-align" => cell.align = Some(match v { "left" => Align::Left, "center" => Align::Center, "right" => Align::Right, _ => return false }),
+            "vertical-align" => cell.vertical = Some(match v { "top" => "top", "middle" => "middle", "bottom" => "bottom", _ => return false }),
+            _ => return false,
+        }
+        true
+    }
+
+    pub fn inset(&self, room: f32) -> f32 {
+        if !self.left_auto { 0. } else if self.right_auto { room.max(0.) / 2. } else { room.max(0.) }
+    }
+}
+
 #[derive(Default)]
 pub struct Style {
+    pub table: TableStyle,
     pub feishu: bool,
     pub tokens: Vec<Option<Hsla>>,
     values: HashMap<&'static str, Val>,
@@ -813,8 +859,11 @@ fn parse_with_fonts<'a>(css: &str, fonts: &mut dyn FnMut() -> &'a [String]) -> R
             if sel == ":root" { continue }
             for (n, v) in &r.decls {
                 let v = subst(v, &vars, 0);
+                if st.table.declaration(sel, n, &v) { continue }
+                // Keep td's historical alias for table border and text size.
+                let sel = if sel == "td" { "table" } else { sel.as_str() };
                 let mut set = |prop: &str, val: String| {
-                    let targets: Vec<&str> = if sel == "li::marker" { vec!["ul li::marker", "ol li::marker"] } else { vec![sel.as_str()] };
+                    let targets: Vec<&str> = if sel == "li::marker" { vec!["ul li::marker", "ol li::marker"] } else { vec![sel] };
                     let mut hit = false;
                     for t in targets {
                         if let Some(p) = PROPS.iter().find(|p| p.sel == t && p.prop == prop) { raw.push((p, val.clone())); hit = true; }
@@ -1331,6 +1380,22 @@ mod tests {
         // a value of the user's own still counts
         let mine = old.replacen("background-color: #fbfbfb", "background-color: #fdfdfd", 1);
         assert_eq!(parse(&mine, &[]).unwrap().0.color("pre.bg"), Some(crate::theme::adapt(crate::theme::c(0xfdfdfd))));
+    }
+
+    #[test]
+    fn table_css_separates_headers_body_and_grid() {
+        let (s, _, warnings) = super::parse("table{width:100%;margin-left:auto;margin-right:auto}th,td{text-align:center;vertical-align:middle}th{font-weight:bold}td{font-size:16px;text-align:right}", &[]).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(s.table.fill && !s.table.equal);
+        let (fixed, _, warnings) = super::parse("table{width:100%;table-layout:fixed}", &[]).unwrap();
+        assert!(fixed.table.fill && fixed.table.equal && warnings.is_empty());
+        assert_eq!((s.table.inset(200.), s.table.inset(-10.)), (100., 0.));
+        assert_eq!(s.table.header.weight, Some(700.));
+        assert_eq!(s.table.body.weight, None);
+        assert_eq!(s.table.header.align, Some(crate::model::Align::Center));
+        assert_eq!(s.table.body.align, Some(crate::model::Align::Right));
+        assert_eq!(s.table.body.vertical, Some("middle"));
+        assert_eq!(s.num("table.size"), 16.);
     }
 
     #[test]
