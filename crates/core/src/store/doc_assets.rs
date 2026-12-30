@@ -337,6 +337,57 @@ mod tests {
         assert!(names_it(&s, &id, &d.join("工作/图/x.png")), "{}", text(&s, &id));
     }
 
+    /// The current page need not contain the
+    /// picture when a rename happens. Undo and redo can bring it back later.
+    #[test]
+    fn renamed_ancestors_follow_an_image_through_undo_and_redo() {
+        let d = crate::vfs::TestDir::new("fdl-open-folder-history");
+        let mut s = Store::open_at(d.to_path_buf()).unwrap();
+        let folder = s.create_folder("Old", None).unwrap();
+        let id = s.create_markdown_in(&page("Note", vec![Block::text("text")]), "", Some(&folder)).unwrap();
+        picture(&mut s, &id, "a.png");
+        let mut editor = Core::new(s.load_for_edit(&id, false).unwrap());
+        let image = editor.doc.blocks.iter().find(|b| matches!(b.kind, BlockKind::Image { .. })).unwrap().id;
+        editor.delete_block(image);
+        assert!(editor.doc.asset_sources().is_empty());
+        let journal = s.track_file_changes();
+        s.rename(&folder, "Middle").unwrap();
+        s.rename(&folder, "Final").unwrap();
+        editor.follow_assets(&journal.take_assets());
+        assert!(editor.undo());
+        let final_path = d.join("Final/Note.assets/a.png");
+        assert_eq!(editor.doc.asset_sources().iter().map(Path::new).collect::<Vec<_>>(), [final_path.as_path()]);
+        assert!(editor.redo());
+        assert!(editor.doc.asset_sources().is_empty());
+        assert!(editor.undo());
+        s.save_editor_naming_later(&id, &editor.doc).unwrap();
+        assert!(final_path.fs_is_file() && names_it(&s, &id, &final_path));
+        assert_eq!(shown(&s, &id), [final_path]);
+    }
+
+    #[test]
+    fn rename_keeps_an_unsaved_picture_only_in_redo() {
+        let d = crate::vfs::TestDir::new("fdl-open-folder-redo");
+        let mut s = Store::open_at(d.to_path_buf()).unwrap();
+        let folder = s.create_folder("Old", None).unwrap();
+        let id = s.create_markdown_in(&page("Note", vec![Block::text("text")]), "", Some(&folder)).unwrap();
+        let mut editor = Core::new(s.load_for_edit(&id, false).unwrap());
+        let path = s.assets_dir_for(&id).join("b.png");
+        crate::vfs::create_dir_all(path.parent().unwrap()).unwrap();
+        crate::vfs::write(&path, b"unsaved").unwrap();
+        editor.checkpoint(crate::editor::core::EditKind::Other);
+        editor.insert_after(editor.doc.blocks[0].id, image(&path));
+        assert!(editor.undo());
+        assert!(editor.doc.asset_sources().is_empty());
+        let journal = s.track_file_changes();
+        s.rename(&folder, "New").unwrap();
+        editor.follow_assets(&journal.take_assets());
+        assert!(editor.redo());
+        let new = d.join("New/Note.assets/b.png");
+        assert_eq!(editor.doc.asset_sources().iter().map(Path::new).collect::<Vec<_>>(), [new.as_path()]);
+        assert_eq!(crate::vfs::read(&new).unwrap(), b"unsaved");
+    }
+
     /// A relative link stays the same on disk, but the open editor holds an absolute path.
     #[test]
     fn an_open_markdown_page_keeps_its_picture_after_a_folder_rename() {
@@ -358,7 +409,7 @@ mod tests {
         s.save_editor_naming_later(&id, &editor.doc).unwrap();
         let p = d.join("New/Note.assets/a.png");
         assert!(p.fs_is_file() && names_it(&s, &id, &p), "{}", text(&s, &id));
-        assert_eq!(editor.doc.asset_sources(), [p.to_string_lossy().into_owned()]);
+        assert_eq!(editor.doc.asset_sources().iter().map(std::path::Path::new).collect::<Vec<_>>(), [p.as_path()]);
     }
 
     /// The window's way, as found on 0.2.14's release run: a page's picture saved after a listing
@@ -493,7 +544,7 @@ mod tests {
         s.rename(&folder, "周记").unwrap();
         editor.follow_assets(&journal.take_assets());
         let r = d.join("项目/周记/周记.assets/a.png");
-        assert_eq!(editor.doc.asset_sources(), [r.to_string_lossy().into_owned()]);
+        assert_eq!(editor.doc.asset_sources().iter().map(std::path::Path::new).collect::<Vec<_>>(), [r.as_path()]);
         assert!(r.fs_is_file(), "{:?}", s.index[&id].rel);
         assert_eq!(shown(&s, &id), vec![r.clone()]);
         assert_eq!(shown(&s, &other), vec![r]);
