@@ -1812,6 +1812,24 @@ mod tests {
     }
 
     #[test]
+    fn image_alignment_survives_quiet_file_reopen() {
+        let dir = crate::vfs::TestDir::new("quiet-image-alignment");
+        let page = dir.join("page.xml");
+        let mut doc = parse(r#"<title>T</title><img path="a.png" caption="说明" width-ratio="0.5"/><img path="b.png" align="right"/>"#).unwrap();
+        assert_eq!(doc.blocks[0].align, Align::Center);
+        for side in [Align::Left, Align::Right, Align::Center] {
+            doc.blocks[0].align = side;
+            let saved = serialize(&doc);
+            crate::vfs::write(&page, &saved).unwrap();
+            doc = parse(&crate::vfs::read_to_string(&page).unwrap()).unwrap();
+            assert_eq!(doc.blocks[0].align, side);
+            assert_eq!(doc.blocks[1].align, Align::Right);
+            assert!(matches!(&doc.blocks[0].kind, BlockKind::Image { caption: Some(c), share: Some(r), .. } if c == "说明" && *r == 0.5));
+            assert_eq!(serialize(&doc), saved);
+        }
+    }
+
+    #[test]
     fn files_round_trip() {
         let x = "<title>T</title>\n<figure view-type=\"Preview\" align=\"center\"><source path=\"/a/报告 &amp; 1.docx\" name=\"报告 &amp; 1.docx\"/></figure>\n<figure view-type=\"Card\"><source token=\"boxcnX\" name=\"b.zip\"/></figure>\n<p>见 <source path=\"/a/c.pdf\" name=\"c.pdf\"/> 附件</p>\n";
         let doc = parse(x).unwrap();

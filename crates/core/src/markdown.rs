@@ -333,7 +333,9 @@ impl Writer<'_> {
         out
     }
 
-    fn pieces(&mut self, bs: &[Block]) -> Vec<Piece> {
+    fn pieces(&mut self, bs: &[Block]) -> Vec<Piece> { self.pieces_in(bs, false) }
+
+    fn pieces_in(&mut self, bs: &[Block], list_head: bool) -> Vec<Piece> {
         let mut out: Vec<Piece> = vec![];
         let mut prev_list = false;
         let mut prev: Option<&BlockKind> = None;
@@ -359,7 +361,7 @@ impl Writer<'_> {
                 _ => 0,
             };
             self.nest = None;
-            let s = self.block(b, n);
+            let s = self.block(b, n, list_head && out.is_empty());
             let nest = self.nest.take();
             // A block written as nothing (a countdown) leaves the list around it as it was.
             if s.is_empty() && !list {
@@ -382,7 +384,7 @@ impl Writer<'_> {
         out
     }
 
-    fn block(&mut self, b: &Block, seq: u32) -> String {
+    fn block(&mut self, b: &Block, seq: u32, inline_picture: bool) -> String {
         // In a file, an equation of several lines among words is written on one: `$$` lines of
         // its own there would split the paragraph (each of a file's lines is one), and the
         // equation read back as words.
@@ -398,7 +400,7 @@ impl Writer<'_> {
         // What is written first under it, as read back: after children written as nothing (a 电子表格 alone),
         // out of a column (a grid is what its columns hold), or it would be read back as the item's.
         let item = self.opts.file && b.text.is_empty() && matches!(b.kind, BlockKind::Bullet | BlockKind::Ordered { .. } | BlockKind::Todo { .. });
-        let mut kids = (item && !b.children.is_empty()).then(|| self.pieces(&b.children));
+        let mut kids = (item && !b.children.is_empty()).then(|| self.pieces_in(&b.children, true));
         let picture = kids.as_mut().filter(|ps| ps.first().is_some_and(|p| p.picture && !p.text.is_empty() && !p.text.contains('\n'))).map(|ps| {
             let p = ps.remove(0);
             // (the next one first under the item now, as written on its own)
@@ -487,12 +489,17 @@ impl Writer<'_> {
             // In a file that writes Obsidian's `![alt|300](…)`, that.
             // In an Obsidian vault, a picture without a caption is linked the way the vault links.
             // A picture set to one side: an `<img align>` line, below, whatever else the file writes (#763).
-            BlockKind::Image { src, caption, width, .. } if self.opts.in_place && b.align == Align::Center && self.opts.base.is_none() && caption.as_deref().is_none_or(str::is_empty)
+            BlockKind::Image { src, caption, width, share: None, .. } if self.opts.in_place && b.align == Align::Center && self.opts.base.is_none() && caption.as_deref().is_none_or(str::is_empty)
                 && let (Some(a), Some(dir)) = (self.opts.attach, self.opts.dir)
-                && let rel = self.keep(src, true) && !rel.contains("://") && !Path::new(&rel).fs_is_absolute() && !rel.starts_with("data:") => {
+                // Only standalone paragraphs are resolved by wiki_walk. Inside a list
+                // marker or a mixed cell, keep a picture syntax the reader understands.
+                && (!a.wiki || !inline_picture && wiki_picture_name(src))
+                && let rel = self.keep(src, true) && !rel.contains("://") && !Path::new(&rel).fs_is_absolute() && !rel.starts_with("data:")
+                // wiki_walk trims the name and reserves these characters for embeds.
+                && (!a.wiki || !rel.contains(['#', '^', '|']) && !rel.contains("]]") && !rel.split('/').any(|part| part.starts_with(char::is_whitespace))) => {
                 a.picture(&rel, dir, *width)
             }
-            BlockKind::Image { src, caption, width: Some(w), .. } if self.opts.in_place && b.align == Align::Center && self.opts.original.is_some_and(pipe_widths) => {
+            BlockKind::Image { src, caption, width: Some(w), share: None, .. } if self.opts.in_place && b.align == Align::Center && self.opts.original.is_some_and(pipe_widths) => {
                 format!("![{}|{}]({})", escape(caption.as_deref().unwrap_or_default()), w.round(), link_target(&self.keep(src, true)))
             }
             BlockKind::Image { src, caption, width, share, .. } if self.opts.in_place && (width.is_some() || share.is_some() || matches!(b.align, Align::Left | Align::Right)) => {
@@ -1158,6 +1165,10 @@ pub fn resolve_images(blocks: &mut [Block], base: &Path) {
 /// The picture formats the editor shows (`src/editor/image.rs`).
 const PICTURES: [&str; 6] = ["jpeg", "jpg", "png", "gif", "webp", "bmp"];
 
+fn wiki_picture_name(name: &str) -> bool {
+    Path::new(name).extension().and_then(|e| e.to_str()).is_some_and(|ext| PICTURES.iter().any(|p| ext.eq_ignore_ascii_case(p)))
+}
+
 /// On import: a paragraph that is just `![[name.png]]` (or `![[name.png|300]]`)
 /// — how Obsidian and its exports embed a picture — as that picture. Looked up
 /// the way Obsidian does: beside the page, in the vault's attachment folder,
@@ -1212,8 +1223,7 @@ fn wiki_walk(blocks: &mut [Block], find: &mut dyn FnMut(&str) -> Option<PathBuf>
         // `![[page#heading]]` embeds part of a page, not a file.
         let name = name.trim();
         if name.is_empty() || name.contains(['#', '^']) || name.contains("]]") { continue; }
-        let ext = Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
-        if !PICTURES.contains(&ext.as_str()) { continue; }
+        if !wiki_picture_name(name) { continue }
         let Some(path) = find(name) else { continue };
         // `|300` or `|300x200`: the width.
         let width = size.and_then(|s| s.trim().split('x').next()?.trim().parse::<f32>().ok()).filter(|w| *w > 0.);
@@ -1825,7 +1835,7 @@ fn preserve_body(norm: &str, pieces: &[Piece], opts: &Options, strict: bool, lea
                 BlockKind::Ordered { seq: None } => seq = if prev_list && seq > 0 { seq + 1 } else { 1 },
                 _ => seq = 0,
             }
-            let s = w.block(b, seq);
+            let s = w.block(b, seq, false);
             if s.is_empty() && !list { continue; }
             // (as `pieces` writes it: a space first under a list held)
             let s = match s.strip_prefix(' ') { Some(rest) if prev_list && !list && opts.file && b.kind == BlockKind::Text => format!("&#32;{rest}"), _ => s };
@@ -2287,7 +2297,7 @@ fn table(t: &Table, writer: &mut Writer<'_>) -> String {
             for b in blocks() {
                 if matches!(b.kind, BlockKind::Image { .. } | BlockKind::File(_)) {
                     // A backtick in an HTML attribute must not pair with one past the next <br>.
-                    let line = writer.block(b, 1);
+                    let line = writer.block(b, 1, nested || c.blocks.len() > 1);
                     lines.push(if line.starts_with("<img ") { line.replace('`', "&#96;") } else { line });
                     continue
                 }
@@ -2758,7 +2768,40 @@ fn lost_in(bs: &[Block], cell: bool, out: &mut std::collections::BTreeSet<Loss>)
 
 #[cfg(test)]
 mod tests {
-    /// Typora's `[TOC]` (#709): a line of its own is the page's headings, and is written back as it was.
+    #[test]
+    fn recentering_vault_pictures_keeps_list_table_and_svg_images() {
+        let root = crate::vfs::TestDir::new("vault-image-align");
+        for name in ["map.png", "plan.svg"] { crate::vfs::write(root.join(name), b"image").unwrap(); }
+        let vault = Attach::of(&root);
+        let mut source = concat!(
+            "- <img src='map.png' width='120' align='right'>\n\n",
+            "| Plan |\n| --- |\n| before<br><img src='map.png' width='240' align='left'><br>after |\n\n",
+            "<img src='plan.svg' width='160' align='left'>\n\n",
+            "<img src='map.png' width='50%' align='right'>\n\n",
+            "<img src='map.png' width='320' align='left'>\n",
+        ).to_string();
+        let read = |text: &str| {
+            let mut doc = parse_file(text, "page", Some(&root));
+            wiki_images(&mut doc.blocks, &root, Some(&root));
+            doc
+        };
+        for side in [Align::Center, Align::Right, Align::Left, Align::Center] {
+            let mut doc = read(&source);
+            doc.for_each_block_mut(|b| if matches!(b.kind, BlockKind::Image { .. }) { b.align = side });
+            let opts = Options { original: Some(&source), dir: Some(&root), library_dir: Some(&root), wiki: Some((&root, Some(&root))), attach: Some(&vault), ..Default::default() };
+            let out = write_file_with(&doc, "", &opts).text;
+            if side == Align::Center { assert!(out.contains("![[map.png|320]]"), "{out}"); }
+            let mut sizes = vec![];
+            read(&out).for_each_block(|b| if let BlockKind::Image { width, share, .. } = b.kind {
+                assert_eq!(b.align, side, "{out}");
+                sizes.push((width, share));
+            });
+            assert_eq!(sizes, [(Some(120.), None), (Some(240.), None), (Some(160.), None),
+                (None, Some(0.5)), (Some(320.), None)], "{out}");
+            source = out;
+        }
+    }
+
     #[test]
     fn table_picture_alignment_survives_text_column_alignment() {
         let source = r#"| Text |
@@ -2778,6 +2821,7 @@ mod tests {
         }
     }
 
+    /// Typora's `[TOC]` (#709): a line of its own is the page's headings, and is written back as it was.
     #[test]
     fn a_toc_line_is_told_and_kept() {
         let md = "# A\n\n[TOC]\n\n## B\n\n[toc]\n\nsee \\[TOC\\] here\n\n`[TOC]`\n\n- \\[TOC\\]\n";
