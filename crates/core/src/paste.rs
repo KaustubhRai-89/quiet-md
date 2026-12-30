@@ -2047,6 +2047,8 @@ fn md_blocks(lines: &[&str], off: Off, mut spans: Option<&mut Vec<(usize, usize)
     let mut i = 0;
     // Ordered items continue the previous item's numbering.
     let mut last_list = false;
+    // Markdown break padding is ASCII. A full-width or non-breaking space is content.
+    let padding = |c: char| if off.file { matches!(c, ' ' | '\t') } else { c.is_whitespace() };
     // Each pass adds at most one block: (blocks, line) when the pass began.
     let mut mark = (0, 0);
     loop {
@@ -2057,7 +2059,7 @@ fn md_blocks(lines: &[&str], off: Off, mut spans: Option<&mut Vec<(usize, usize)
         // Blank lines only end a block, as in CommonMark, however many in a row: an AI's answer has
         // one between every two blocks and items (a loose list, still one list), and two or three
         // after a nested list; paragraphs are set apart by their spacing, not by empty ones.
-        if line.trim().is_empty() {
+        if line.trim_matches(padding).is_empty() {
             // (a file's list after one counts again, as written; `1.` / `3)` are two lists there)
             if off.file { last_list = false; }
             i += 1;
@@ -2197,7 +2199,7 @@ fn md_blocks(lines: &[&str], off: Off, mut spans: Option<&mut Vec<(usize, usize)
             children.extend(lazy.iter().map(|l| Block::new(BlockKind::Text, md_inline(&tabs(l)))));
             children.extend(md_blocks(&sub, off, None));
             // (the picture is the item's content, not words: the item keeps none of its own)
-            let words = if sole.is_some() { "" } else { text.trim() };
+            let words = if sole.is_some() { "" } else { text.trim_matches(padding) };
             out.push(Block::new(kind, md_inline(words)).with_children(children));
             last_list = true;
             i = j;
@@ -2205,10 +2207,11 @@ fn md_blocks(lines: &[&str], off: Off, mut spans: Option<&mut Vec<(usize, usize)
         }
         last_list = false;
         if let Some((done, rest)) = todo_prefix(body).filter(|_| !off.todo) {
-            out.push(Block::new(BlockKind::Todo { done }, md_inline(rest.trim())));
+            out.push(Block::new(BlockKind::Todo { done }, md_inline(rest.trim_matches(padding))));
             i += 1;
             continue;
         }
+        let body = line.trim_matches(padding);
         // `＃` as typed with a Chinese input method counts too.
         let hashes = body.chars().take_while(|&c| c == '#' || c == '＃').count();
         let hlen: usize = body.chars().take(hashes).map(char::len_utf8).sum();
@@ -2217,9 +2220,9 @@ fn md_blocks(lines: &[&str], off: Off, mut spans: Option<&mut Vec<(usize, usize)
         let empty = body.len() == hashes && !body.contains('＃');
         if (1..=if off.file { 6 } else { 9 }).contains(&hashes) && (body[hlen..].starts_with([' ', '\t']) || empty) {
             // Its closing `#`s come after a space (CommonMark): `C#`'s and an escaped one are words.
-            let t = body[hlen..].trim();
+            let t = body[hlen..].trim_matches(padding);
             let words = t.trim_end_matches(['#', '＃']);
-            let t = if words.len() < t.len() && (words.is_empty() || words.ends_with([' ', '\t'])) { words.trim_end() } else { t };
+            let t = if words.len() < t.len() && (words.is_empty() || words.ends_with([' ', '\t'])) { words.trim_end_matches(padding) } else { t };
             out.push(Block::new(BlockKind::Heading { level: hashes as u8, seq_auto: false }, md_inline(t)));
             i += 1;
             continue;
@@ -2232,13 +2235,16 @@ fn md_blocks(lines: &[&str], off: Off, mut spans: Option<&mut Vec<(usize, usize)
         if quote_line(body).is_some() && !off.quote {
             let mut sub = vec![];
             while i < lines.len() {
-                let Some(r) = quote_line(lines[i].trim()) else {
+                // Strip the quote marker before parsing its children. A file's
+                // fenced code can contain meaningful trailing spaces and tabs.
+                let line = lines[i].trim_start_matches(padding);
+                let Some(r) = quote_line(if off.file { line } else { line.trim_end_matches(padding) }) else {
                     // In a file, a line going on from a quote's words without `>` is still the quote's (CommonMark's lazy line).
                     let l = lines[i];
                     let lazy = off.file && sub.last().is_some_and(|s: &&str| !s.trim().is_empty()) && !l.trim().is_empty() && list_item(l).is_none()
                         && fence(l).is_none() && !divider(l) && !l.trim_start().starts_with(['#', '|']) && indent_of(l) < 4;
                     if !lazy { break }
-                    sub.push(l.trim());
+                    sub.push(l.trim_matches(padding));
                     i += 1;
                     continue;
                 };
@@ -2265,11 +2271,11 @@ fn md_blocks(lines: &[&str], off: Off, mut spans: Option<&mut Vec<(usize, usize)
             continue;
         }
         // Leading spaces stay literal; so do a file's tabs (a paste's runs of them are one space).
-        let line = line.trim_end();
+        let line = line.trim_end_matches(padding);
         // A file's `\` at the end of a line, the paragraph going on under it, is the break itself, not a character
         // (CommonMark's hard break, #676): each line is a paragraph here already.
         let goes_on = |l: &&str| matches!(&md_blocks(&[*l], off, None)[..], [b] if b.kind == BlockKind::Text);
-        let line = if off.file && escaped(line.as_bytes(), line.len()) && lines.get(i + 1).is_some_and(goes_on) { line[..line.len() - 1].trim_end() } else { line };
+        let line = if off.file && escaped(lines[i].as_bytes(), lines[i].len()) && lines.get(i + 1).is_some_and(goes_on) { line[..line.len() - 1].trim_end_matches(padding) } else { line };
         out.push(Block::new(BlockKind::Text, md_inline(&if off.file { line.to_string() } else { tabs(line) })));
         i += 1;
     }

@@ -478,6 +478,8 @@ impl Writer<'_> {
             }
             BlockKind::Callout { emoji, .. } => {
                 let body = self.blocks(&b.children);
+                // Omitted children can leave no body. The file reader supplies an empty paragraph.
+                let body = if self.opts.file && body.is_empty() { BLANK } else { body.as_str() };
                 indent(&format!("{emoji} {body}"), "> ")
             }
             BlockKind::Divider => "---".into(),
@@ -1058,14 +1060,15 @@ pub fn front_yaml(front: &str) -> &str {
 /// its line breaks and the blank lines after it otherwise. None at all when
 /// `yaml` says nothing.
 pub fn framed_front(yaml: &str, disk: &str) -> String {
-    if front_yaml(disk) == yaml && !disk.is_empty() { return disk.to_string() }
+    let old = front_yaml(disk);
+    if old == yaml && !disk.is_empty() { return disk.to_string() }
     if crate::props::is_empty(yaml) { return String::new() }
-    let nl = if disk.contains("\r\n") || disk.is_empty() && yaml.contains("\r\n") { "\r\n" } else { "\n" };
-    let tail = disk.trim_end_matches(['\n', '\r']);
-    let blank = if disk.is_empty() { "" } else { &disk[tail.len()..] };
-    let blank = blank.strip_prefix(nl).unwrap_or(blank);
+    let nl = if disk.starts_with("---\r\n") || disk.is_empty() && yaml.contains("\r\n") { "\r\n" } else { "\n" };
+    // The closing fence can have a different line ending, trailing spaces or no final newline.
+    let end = disk.strip_prefix("---").and_then(|s| s.strip_prefix(nl)).and_then(|s| s.strip_prefix(old))
+        .filter(|s| s.starts_with("---")).unwrap_or(if nl == "\r\n" { "---\r\n" } else { "---\n" });
     let sep = if yaml.ends_with('\n') { "" } else { nl };
-    format!("---{nl}{yaml}{sep}---{nl}{blank}")
+    format!("---{nl}{yaml}{sep}{end}")
 }
 
 /// When front matter (`front_matter`'s first part) says its page was made
@@ -1714,7 +1717,12 @@ pub fn write_file_with(doc: &Document, front: &str, opts: &Options) -> Export {
     let body = grouped_lines(&body, &opts).filter(|s| reads_as(s, &joined(&pieces), &opts)).unwrap_or(body);
     let body = if front.is_empty() { not_front_matter(body) } else { body };
     // (front matter whose closing `---` ends the file has no line break after it to start the body on)
-    let text = if body.trim().is_empty() { front.to_string() } else if front.is_empty() || front.ends_with('\n') { format!("{front}{body}") } else { format!("{front}\n{body}") };
+    let text = if body.trim_matches([' ', '\t', '\r', '\n']).is_empty() { front.to_string() } else {
+        let sep = if front.ends_with('\r') && body.starts_with('\n') { "\r" }
+            else if front.is_empty() || front.ends_with(['\r', '\n']) { "" }
+            else if front.starts_with("---\r\n") { "\r\n" } else { "\n" };
+        format!("{front}{sep}{body}")
+    };
     Export { text, files: w.files, generated: vec![], missing: 0 }
 }
 
@@ -1724,8 +1732,10 @@ pub fn write_file_with(doc: &Document, front: &str, opts: &Options) -> Export {
 /// blank lines stay too. Only changed blocks take the written form.
 fn preserve(original: &str, pieces: &[Piece], opts: &Options, strict: bool, least: bool) -> String {
     let (_, body) = front_matter(original.trim_start_matches('\u{feff}'));
-    let crlf = body.contains("\r\n");
+    // Use the same line coordinates as markdown_to_blocks_with_lines, including lone CR.
     let norm = body.replace("\r\n", "\n");
+    let lone_cr = norm.contains('\r');
+    let norm = if lone_cr { norm.replace('\r', "\n") } else { norm };
     let mut out = preserve_body(&norm, pieces, opts, strict, least);
     // Link definitions show nothing, so nothing in the editor removes them: those the
     // blocks around them took away go last, for the kept lines that link to them (#598).
@@ -1742,8 +1752,8 @@ fn preserve(original: &str, pieces: &[Piece], opts: &Options, strict: bool, leas
         // (a file that did not end in a line break still does not)
         if !norm.ends_with('\n') && norm.trim_end().ends_with(lost[lost.len() - 1]) { out.pop(); }
     }
-    if !crlf { return out }
-    if body.len() - norm.len() == norm.bytes().filter(|b| *b == b'\n').count() {
+    if body.len() == norm.len() && !lone_cr { return out }
+    if !lone_cr && body.len() - norm.len() == norm.bytes().filter(|b| *b == b'\n').count() {
         return out.replace('\n', "\r\n");
     }
     mixed_endings(body, &out)
@@ -1753,20 +1763,33 @@ fn preserve(original: &str, pieces: &[Piece], opts: &Options, strict: bool, leas
 // A replacement takes the ending of the line it replaces. Additional lines
 // follow their neighbour without shifting the endings of the untouched tail.
 fn mixed_endings(body: &str, out: &str) -> String {
-    let old: Vec<_> = body.split_inclusive('\n').collect();
-    let matched = match_pieces(&body.lines().collect::<Vec<_>>(), &out.lines().collect::<Vec<_>>());
+    let mut old = vec![];
+    let mut endings = vec![];
+    let mut rest = body;
+    while let Some(i) = rest.find(['\r', '\n']) {
+        let (line, tail) = rest.split_at(i);
+        let n = if tail.starts_with("\r\n") { 2 } else { 1 };
+        old.push(line);
+        endings.push(&tail[..n]);
+        rest = &tail[n..];
+    }
+    if !rest.is_empty() { old.push(rest); }
+    let matched = match_pieces(&old, &out.lines().collect::<Vec<_>>());
     let mut result = String::with_capacity(out.len());
     let mut cursor = 0;
-    let mut crlf = old.first().is_some_and(|l| l.ends_with("\r\n"));
+    let mut ending = endings.first().copied().unwrap_or("\n");
     let mut anchors = matched.iter().flatten().copied().peekable();
     for (line, index) in out.split_inclusive('\n').zip(&matched) {
         let Some(text) = line.strip_suffix('\n') else { result.push_str(line); break };
         if let Some(i) = index { cursor = *i; anchors.next(); }
-        if let Some(source) = old.get(cursor).filter(|s| s.ends_with('\n') && anchors.peek().is_none_or(|i| cursor < *i)) {
-            crlf = source.ends_with("\r\n");
+        if let Some(&source) = endings.get(cursor).filter(|_| anchors.peek().is_none_or(|i| cursor < *i)) {
+            ending = source;
         }
         result.push_str(text);
-        result.push_str(if crlf { "\r\n" } else { "\n" });
+        // Removing a line can put a lone CR next to a blank line's LF.
+        // Keep both breaks instead of accidentally making one CRLF.
+        if ending == "\n" && result.ends_with('\r') { result.push('\r'); }
+        result.push_str(ending);
         cursor += 1;
     }
     result
@@ -1874,7 +1897,7 @@ fn preserve_body(norm: &str, pieces: &[Piece], opts: &Options, strict: bool, lea
         match m {
             Some(k) if breaks(k) => {
                 let t = text_of(old[k].1);
-                let words = t[..t.len() - 1].trim_end();
+                let words = t[..t.len() - 1].trim_end_matches([' ', '\t']);
                 out.push_str(words);
                 hold_next = t[words.len()..].to_string();
             }
@@ -1889,7 +1912,16 @@ fn preserve_body(norm: &str, pieces: &[Piece], opts: &Options, strict: bool, lea
                     Some(s) => out.push_str(&s),
                     None => out.push_str(&edited(&p.text, &was)),
                 }
-                if p.para && at[j].is_some_and(breaks) { hold_next.push('\\'); }
+                // Keep a Markdown hard break only if the next paragraph still follows on the next line.
+                if p.para && let Some(k) = at[j] && tight_at(k + 1) {
+                    if crate::paste::escaped(was.as_bytes(), was.len()) {
+                        // The reader strips padding before a break. Keep it with the marker, as for unchanged lines.
+                        let words = was[..was.len() - 1].trim_end_matches([' ', '\t']);
+                        hold_next.push_str(&was[words.len()..]);
+                    } else if was.ends_with("  ") {
+                        hold_next.push_str(&was[was.trim_end_matches([' ', '\t']).len()..]);
+                    }
+                }
             }
         }
         if p.para && hold_next.is_empty() && crate::paste::escaped(out.as_bytes(), out.len()) { hold_next.push('\\'); }
@@ -1910,7 +1942,7 @@ fn preserve_body(norm: &str, pieces: &[Piece], opts: &Options, strict: bool, lea
         }
     }
     // A file that did not end in a line break still does not.
-    if !norm.trim().is_empty() && !norm.ends_with('\n') && out.ends_with('\n') && !out.ends_with("\n\n") { out.pop(); }
+    if !norm.trim_matches([' ', '\t', '\n']).is_empty() && !norm.ends_with('\n') && out.ends_with('\n') && !out.ends_with("\n\n") { out.pop(); }
     out
 }
 
@@ -1928,11 +1960,95 @@ fn nested_kept(head: &str, kids: &[Piece], was: &str, was_written: Option<&str>,
     let prefix = &first[..first.len() - first.trim_start().len()];
     if prefix.is_empty() || !rest.lines().all(|l| l.trim().is_empty() || l.starts_with(prefix)) { return None; }
     let inner: String = rest.lines().map(|l| l.strip_prefix(prefix).unwrap_or("")).collect::<Vec<_>>().join("\n");
+    // The item's own line is outside preserve_body's paragraph pairs.
+    // Keep its two-space break before an immediate continuation, too.
+    let hard = was_head.ends_with("  ") && rest.lines().next() == Some(first)
+        && kids.first().is_some_and(|p| p.para || p.picture);
     let kids = preserve_body(&inner, kids, opts, strict, least);
     let kids = kids.trim_end_matches('\n').lines().map(|l| if l.is_empty() { String::new() } else { format!("{prefix}{l}") }).collect::<Vec<_>>().join("\n");
     // The line as it was when only the children changed.
-    let head = if was_written.and_then(|w| w.lines().next()) == Some(head) { was_head.to_string() } else { edited(head, was_head) };
+    let mut head = if was_written.and_then(|w| w.lines().next()) == Some(head) { was_head.to_string() } else { edited(head, was_head) };
+    if hard && !head.ends_with(' ') && !kids.starts_with('\n') {
+        head.push_str(&was_head[was_head.trim_end_matches([' ', '\t']).len()..]);
+    }
     Some(format!("{head}\n{kids}"))
+}
+
+// A quote is one piece even when only one of its paragraphs changed.
+// Pair the nonblank lines at the same depth before restoring hard breaks.
+fn quote_breaks(was: &str, text: &str) -> Option<String> {
+    fn depth(line: &str) -> usize {
+        line.bytes().take_while(|&c| matches!(c, b'>' | b' ' | b'\t')).filter(|&c| c == b'>').count()
+    }
+    let blank = |l: &str| l.trim_matches(['>', ' ', '\t']).is_empty();
+    let marker = |l: &str| crate::paste::escaped(l.as_bytes(), l.len()) || l.ends_with("  ");
+    // Restore only the quote markers and their optional single space. Any
+    // further indentation belongs to the content (e.g. a nested code block).
+    fn prefix(line: &str, level: usize) -> Option<&str> {
+        let mut rest = line;
+        for _ in 0..level {
+            let after = rest.strip_prefix('>')?;
+            rest = after.strip_prefix(' ').unwrap_or(after);
+        }
+        Some(&line[..line.len() - rest.len()])
+    }
+    // An insertion or deletion shifts the following rows. Keep the exact
+    // separators only where the same two neighbours survive (#846).
+    if was.lines().filter(|l| !blank(l)).count() != text.lines().filter(|l| !blank(l)).count() {
+        let old: Vec<_> = was.lines().collect();
+        let new: Vec<_> = text.lines().collect();
+        let rows = |lines: &[&str]| lines.iter().enumerate().filter_map(|(i, l)| (!blank(l)).then_some(i)).collect::<Vec<_>>();
+        let a = rows(&old);
+        let b = rows(&new);
+        fn words(line: &str) -> Option<&str> {
+            let rest = line.strip_prefix('>')?;
+            let body = rest.strip_prefix(' ').unwrap_or(rest);
+            let clean = if crate::paste::escaped(body.as_bytes(), body.len()) {
+                body.strip_suffix('\\')?.trim_end_matches([' ', '\t'])
+            } else if body.ends_with("  ") { body.trim_end_matches([' ', '\t']) } else { body };
+            (!clean.is_empty() && !clean.starts_with('>')).then_some(clean)
+        }
+        let left = a.iter().map(|&i| words(old[i])).collect::<Option<Vec<_>>>()?;
+        let right = b.iter().map(|&i| words(new[i])).collect::<Option<Vec<_>>>()?;
+        let matches = match_pieces(&left, &right);
+        let mut out = Vec::new();
+        let mut start = 0;
+        for (j, &i) in b.iter().enumerate() {
+            out.extend_from_slice(&new[start..i]);
+            start = i + 1;
+            if let Some(k) = matches[j] {
+                if matches.get(j + 1) == Some(&Some(k + 1)) {
+                    out.extend_from_slice(&old[a[k]..a[k + 1]]);
+                    start = b[j + 1];
+                } else {
+                    out.push(&old[a[k]][..prefix(old[a[k]], 1)?.len() + left[k].len()]);
+                }
+            } else { out.push(new[i]); }
+        }
+        out.extend_from_slice(&new[start..]);
+        return Some(out.join("\n"));
+    }
+    let mut lines = text.lines().filter(|l| !blank(l));
+    let mut original = was.lines().peekable();
+    let mut out = String::new();
+    while let Some(old) = original.next() {
+        if !out.is_empty() { out.push('\n'); }
+        if blank(old) { out.push_str(old); continue }
+        let new = lines.next()?;
+        let level = depth(old);
+        if level == 0 || depth(new) != level { return None }
+        if let (Some(before), Some(after)) = (prefix(old, level), prefix(new, level)) {
+            out.push_str(before);
+            out.push_str(&new[after.len()..]);
+        } else {
+            out.push_str(new);
+        }
+        if marker(old) && !marker(new) && original.peek().is_some_and(|l| !blank(l) && depth(l) == level) {
+            let words = old.strip_suffix('\\').unwrap_or(old).trim_end_matches([' ', '\t']);
+            out.push_str(&old[words.len()..]);
+        }
+    }
+    lines.next().is_none().then_some(out)
 }
 
 /// `text` (one block as written) in the ways `was` (the lines of the block it
@@ -1967,10 +2083,21 @@ fn as_written(text: &str, was: &str, opts: &Options) -> String {
         }).collect::<Vec<_>>().join("\n");
         try_it(&mut out, next);
     }
+    // A literal Unicode space beside an item's marker can stay literal if it reads back identically.
+    if out.contains("&#") && was.contains(['\u{3000}', '\u{a0}', '\u{202f}']) {
+        let mut next = out.clone();
+        for (entity, space) in [("&#12288;", "\u{3000}"), ("&#160;", "\u{a0}"), ("&#8239;", "\u{202f}")] {
+            if was.contains(space) && !was.contains(entity) { next = next.replace(entity, space); }
+        }
+        if next != out { try_it(&mut out, next); }
+    }
     // A quote or callout whose lines went on without `>` blank lines between them.
     let blank_quote = |l: &str| !l.is_empty() && l.trim_end().chars().all(|c| c == '>' || c == ' ');
     if was_t.starts_with('>') && !was.lines().any(blank_quote) && out.lines().any(blank_quote) {
         let next = out.lines().filter(|l| !blank_quote(l)).collect::<Vec<_>>().join("\n");
+        try_it(&mut out, next);
+    }
+    if was_t.starts_with('>') && out.starts_with('>') && let Some(next) = quote_breaks(was, &out) && next != out {
         try_it(&mut out, next);
     }
     // A table's alignment row, as the file drew it.
@@ -2083,7 +2210,7 @@ fn reads_as(body: &str, canonical: &str, opts: &Options) -> bool {
 
 /// For each new piece, the old one it is (longest common subsequence of
 /// equal texts). The unchanged start and end are matched first, so a
-/// typical edit leaves a small middle; a huge middle is left unmatched.
+/// typical edit leaves a small middle; a huge middle uses a linear alignment.
 fn match_pieces(old: &[&str], new: &[&str]) -> Vec<Option<usize>> {
     let mut out = vec![None; new.len()];
     let mut a = 0;
@@ -2091,7 +2218,28 @@ fn match_pieces(old: &[&str], new: &[&str]) -> Vec<Option<usize>> {
     let (mut eo, mut en) = (old.len(), new.len());
     while eo > a && en > a && old[eo - 1] == new[en - 1] { eo -= 1; en -= 1; out[en] = Some(eo); }
     let (o, n) = (&old[a..eo], &new[a..en]);
-    if o.is_empty() || n.is_empty() || o.len() * n.len() > 4_000_000 { return out; }
+    if o.is_empty() || n.is_empty() { return out; }
+    if o.len().saturating_mul(n.len()) > 4_000_000 {
+        // Match either from the beginning or from the end, with one gap
+        // for inserted/deleted paragraphs. Pick the split with the most
+        // exact matches, so a repeated line cannot steal the whole suffix.
+        let len = o.len().min(n.len());
+        let (di, dj) = (o.len() - len, n.len() - len);
+        let mut split = len;
+        if di != dj {
+            let (mut best, mut gain) = (0isize, 0isize);
+            split = 0;
+            for (k, (before, after)) in o.iter().zip(n).enumerate() {
+                gain += (before == after) as isize - (o[k + di] == n[k + dj]) as isize;
+                if gain >= best { best = gain; split = k + 1; }
+            }
+        }
+        for k in 0..len {
+            let (i, j) = if k < split { (k, k) } else { (k + di, k + dj) };
+            if o[i] == n[j] { out[a + j] = Some(a + i); }
+        }
+        return out;
+    }
     // lcs[i][j]: the longest common subsequence of o[i..] and n[j..].
     let w = n.len() + 1;
     let mut lcs = vec![0u32; (o.len() + 1) * w];
@@ -2217,7 +2365,8 @@ fn table(t: &Table, writer: &mut Writer<'_>) -> String {
 
 fn indent(s: &str, prefix: &str) -> String {
     s.lines()
-        .map(|l| if l.is_empty() && prefix.trim().is_empty() { String::new() } else { format!("{prefix}{l}").trim_end().to_string() })
+        // Trim only the marker of an empty line, never a nested code line.
+        .map(|l| if l.is_empty() { prefix.trim_end().to_string() } else { format!("{prefix}{l}") })
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -2662,6 +2811,257 @@ mod tests {
             assert!(d.blocks[0].is_toc(), "{md:?}");
             assert_eq!(write_file_with(&d, "", &Options { original: Some(md), ..Default::default() }).text, md);
         }
+    }
+
+    #[test]
+    fn unicode_only_lines_stay_editable_in_files_and_quotes() {
+        for gap in ["　　", "\u{a0}", "\u{202f}", "\u{2009}", "　\u{a0}"] {
+            for prefix in ["", "> "] {
+                let src = format!("{prefix}{gap}\n");
+                let out = preserved(&src, |d| {
+                    let b = &mut d.blocks[0];
+                    let line = if prefix.is_empty() { b } else { &mut b.children[0] };
+                    assert_eq!(line.text.text, gap, "{src:?}");
+                    line.text.push("甲", Marks::default());
+                });
+                assert_eq!(out, format!("{prefix}{gap}甲\n"), "{src:?}");
+                assert_eq!(preserved(&src, |_| {}), src);
+                let bare = src.trim_end_matches('\n');
+                assert_eq!(preserved(bare, |_| {}), bare);
+            }
+            let src = format!("first\r\n{gap}\r\nlast\r\n");
+            let out = preserved(&src, |d| {
+                assert_eq!(d.blocks.len(), 3);
+                d.blocks[2].text.push("!", Marks::default());
+            });
+            assert_eq!(out, src.replace("last", "last!"));
+        }
+        assert_eq!(parse_file("first\n \t \nlast\n", "", None).blocks.len(), 2);
+    }
+
+    #[test]
+    fn unicode_spacing_preserves_authored_entities_and_ascii_breaks() {
+        let original = "- &#12288;任务\u{3000}\n";
+        assert_eq!(preserved(original, |d| d.blocks[0].text.push("甲", Marks::default())), "- &#12288;任务\u{3000}甲\n");
+        let original = "甲\u{3000}  \n乙\n";
+        assert_eq!(preserved(original, |d| d.blocks[1].text.push("丙", Marks::default())), "甲\u{3000}  \n乙丙\n");
+    }
+
+    #[test]
+    fn unicode_spacing_in_markdown_items_survives_edits() {
+        for prefix in ["- ", "1. ", "- [ ] ", "# ", "> "] {
+            let original = format!("{prefix}\u{3000}内容\u{a0}\n");
+            let appended = preserved(&original, |d| {
+                let b = &mut d.blocks[0];
+                let line = if prefix == "> " { &mut b.children[0] } else { b };
+                assert_eq!(line.text.text, "\u{3000}内容\u{a0}", "{prefix}");
+                line.text.push("乙", Marks::default());
+            });
+            assert_eq!(appended, format!("{prefix}\u{3000}内容\u{a0}乙\n"));
+        }
+    }
+
+    #[test]
+    fn unicode_spaces_before_appended_text_survive_file_edits() {
+        for gap in ["\u{3000}", "\u{a0}", "\u{202f}", "\u{3000}\u{3000}"] {
+            let original = format!("粘贴结果{gap}\n");
+            assert_eq!(preserved(&original, |_| {}), original);
+            let edited = preserved(&original, |d| d.blocks[0].text.insert_plain(0, "新", Marks::default()));
+            assert_eq!(parse_file(&edited, "", None).blocks[0].text.text, format!("新粘贴结果{gap}"));
+            let appended = preserved(&original, |d| d.blocks[0].text.push("乙丙", Marks::default()));
+            assert_eq!(appended, format!("粘贴结果{gap}乙丙\n"));
+            let hard = format!("前{gap}\\\n后\n");
+            let doc = parse_file(&hard, "", None);
+            assert_eq!(doc.blocks[0].text.text, format!("前{gap}"));
+        }
+    }
+
+    #[test]
+    fn editing_a_line_keeps_padding_before_a_backslash_break() {
+        for newline in ["\n", "\r\n"] {
+            for gap in [" ", "   ", "\t", " \t "] {
+                let src = format!("京都{gap}\\{newline}大阪{newline}");
+                let edited = preserved(&src, |d| d.blocks[0].text.push("站", Marks::default()));
+                assert_eq!(edited, src.replace("京都", "京都站"));
+                assert_eq!(parse_file(&edited, "", None).blocks[0].text.text, "京都站");
+                let shortened = preserved(&src, |d| {
+                    d.blocks[0].text.push("站", Marks::default());
+                    d.blocks.pop();
+                });
+                assert_eq!(shortened, format!("京都站{newline}"));
+            }
+        }
+    }
+
+    #[test]
+    fn quote_edits_keep_hard_breaks_only_between_surviving_lines() {
+        for eol in ["\n", "\r\n"] {
+            for marker in ["  ", "    ", "\\", " \t\\"] {
+                let src = format!("> first{marker}{eol}> second{eol}{eol}last{eol}");
+                for (i, word) in ["first", "second"].into_iter().enumerate() {
+                    let out = preserved(&src, |d| d.blocks[0].children[i].text.push("!", Marks::default()));
+                    assert_eq!(out, src.replace(word, &format!("{word}!")));
+                }
+                let out = preserved(&src, |d| { d.blocks[0].children.pop(); });
+                assert_eq!(out, format!("> first{eol}{eol}last{eol}"));
+            }
+        }
+        for src in ["> first  \n> second\n>\n> third\n", "> > first\\\n> > second\n"] {
+            let out = preserved(src, |d| d.for_each_block_mut(|b| {
+                if b.text.text == "second" { b.text = RichText::plain("edited"); }
+            }));
+            assert_eq!(out, src.replace("second", "edited"));
+        }
+    }
+
+    #[test]
+    fn quote_edits_keep_compact_markers_without_adding_spaces() {
+        for eol in ["\n", "\r\n"] {
+            for body in [">first\n>second\n", ">>first\n>>second\n", ">first  \n> second\n>\n>third\n", ">first\n> second\n"] {
+                let src = body.replace('\n', eol);
+                let out = preserved(&src, |d| d.for_each_block_mut(|b| {
+                    if b.text.text == "second" { b.text = RichText::plain("edited"); }
+                }));
+                assert_eq!(out, src.replace("second", "edited"));
+            }
+        }
+    }
+
+    #[test]
+    fn adding_or_removing_quote_rows_keeps_untouched_spacing() {
+        for eol in ["\n", "\r\n"] {
+            let body = ">one  \n>two\n>\n>\n> three\\\n> four\n".replace('\n', eol);
+            let append = preserved(&body, |d| d.blocks[0].children.push(Block::text("five")));
+            assert!(append.starts_with(&body), "{append:?}");
+            let drop_last = preserved(&body, |d| { d.blocks[0].children.pop(); });
+            assert_eq!(drop_last, ">one  \n>two\n>\n>\n> three\n".replace('\n', eol));
+            let drop_first = preserved(&body, |d| { d.blocks[0].children.remove(0); });
+            assert_eq!(drop_first, body.strip_prefix(&format!(">one  {eol}")).unwrap());
+            let insert = preserved(&body, |d| d.blocks[0].children.insert(1, Block::text("new")));
+            assert!(insert.ends_with(body.split_once(eol).unwrap().1), "{insert:?}");
+            assert_eq!(parse_file(&insert, "", None).blocks[0].children[1].text.text, "new");
+        }
+    }
+
+    #[test]
+    fn empty_emoji_callout_is_stable_on_first_write() {
+        use super::*;
+        let mut doc = parse_file("> 💡 正文\n\n保留\n", "t", None);
+        assert!(matches!(doc.blocks[0].kind, BlockKind::Callout { md: None, .. }));
+        doc.blocks[0].children.clear();
+        let once = write_file(&doc, "", None);
+        assert!(once.starts_with("> 💡 &nbsp;\n"));
+        assert_eq!(write_file(&parse_file(&once, "t", None), "", None), once);
+    }
+
+    #[test]
+    fn repeated_obsidian_edits_preserve_unrelated_breaks_and_indentation() {
+        use super::*;
+        for lines in [true, false] {
+            let vault = Attach { lines, ..Attach::of(Path::new("/no-such-vault")) };
+            for eol in ["\n", "\r\n"] {
+                let mut source = "# 项目\n\n>摘录  \n>第二行\n>\n>\n> 结论\n\n\n　第一段\n\n下一段\n\n- 清单\n  - 子项\n".replace('\n', eol);
+                for (word, suffix) in [("下一段", "。"), ("第二行", "补充"), ("　第一段", "！")] {
+                    let mut doc = parse_file(&source, "笔记", None);
+                    let line = doc.blocks.iter_mut().flat_map(|b| std::iter::once(&mut b.text).chain(b.children.iter_mut().map(|c| &mut c.text)))
+                        .find(|text| text.text == word).unwrap();
+                    line.push(suffix, Marks::default());
+                    let out = write_file_with(&doc, "", &Options { original: Some(&source), attach: Some(&vault), ..Default::default() }).text;
+                    assert_eq!(out, source.replace(word, &format!("{word}{suffix}")), "lines={lines}, edit={word}");
+                    source = out;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quote_edits_keep_soft_wraps_and_consecutive_blank_lines() {
+        for eol in ["\n", "\r\n"] {
+            for gap in [">", ">\n>", ">\n>\n>"] {
+                let src = format!("> first\n> second\n{gap}\n> third\n> fourth\n").replace('\n', eol);
+                for (i, word) in ["first", "second", "third", "fourth"].into_iter().enumerate() {
+                    let saved = preserved(&src, |d| d.blocks[0].children[i].text.push("!", Marks::default()));
+                    assert_eq!(saved, src.replace(word, &format!("{word}!")));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hard_breaks_keep_mixed_padding_on_edits_and_quote_insertions() {
+        for eol in ["\n", "\r\n"] {
+            for gap in ["\t  ", " \t   "] {
+                for prefix in ["", "- "] {
+                    let indent = if prefix.is_empty() { "" } else { "    " };
+                    let src = format!("{prefix}京都{gap}{eol}{indent}大阪{eol}");
+                    let out = preserved(&src, |d| d.blocks[0].text.push("站", Marks::default()));
+                    assert_eq!(out, src.replace("京都", "京都站"));
+                }
+                let src = format!(">京都{gap}{eol}>大阪{eol}");
+                let out = preserved(&src, |d| d.blocks[0].children.push(Block::text("东京")));
+                assert!(out.starts_with(&src), "{out:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn editing_a_line_keeps_its_two_space_break() {
+        for newline in ["\n", "\r\n"] {
+            for spaces in ["  ", "   ", "     "] {
+                let src = format!("京都{spaces}{newline}大阪{spaces}{newline}东京{newline}");
+                for i in 0..2 {
+                    let out = preserved(&src, |d| d.blocks[i].text.push("站", Marks::default()));
+                    let city = ["京都", "大阪"][i];
+                    assert_eq!(out, src.replace(city, &format!("{city}站")));
+                }
+            }
+        }
+        for (src, expected) in [
+            ("旧文 \n下行\n", "新文\n下行\n"),
+            ("旧文  \n\n下段\n", "新文\n\n下段\n"),
+            ("旧文  \n# 标题\n", "新文\n\n# 标题\n"),
+            ("旧文  \n", "新文\n"),
+        ] {
+            assert_eq!(preserved(src, |d| d.blocks[0].text = RichText::plain("新文")), expected);
+        }
+        let src = "第一行　\\\n第二行\n";
+        let out = preserved(src, |d| { d.blocks.pop(); });
+        assert_eq!(parse_file(&out, "", None).blocks[0].text.text, "第一行　");
+        let src = "路径\\  \n下行\n";
+        assert_eq!(parse_file(src, "", None).blocks[0].text.text, "路径\\");
+        assert_eq!(preserved(src, |d| d.blocks[0].text.push("甲", Marks::default())), "路径\\甲  \n下行\n");
+        let src = "第一行  \n第二行\n";
+        assert_eq!(preserved(src, |d| {
+            d.blocks[0].text.push("甲", Marks::default());
+            d.blocks.pop();
+        }), "第一行甲\n");
+    }
+
+    #[test]
+    fn typora_toc_and_quoted_list_keep_fenced_whitespace_after_edit() {
+        let src = "[TOC]\n\n## Task 1\n\n> 1. Verify\n>\n>    ```bash\n>    value  \n>    [TOC]\t\n>    ```\n> 2. Finish\n\n> [!TIP]\n> - [ ] Check\n>- [x] Done\n";
+        let check = |doc: &Document| {
+            assert!(doc.blocks[0].is_toc());
+            let quote = &doc.blocks[2];
+            assert_eq!(quote.kind, BlockKind::Quote);
+            assert_eq!(quote.children.len(), 2);
+            assert!(quote.children.iter().all(|b| matches!(b.kind, BlockKind::Ordered { .. })));
+            let code = &quote.children[0].children[0];
+            assert!(matches!(code.kind, BlockKind::Code { .. }));
+            assert_eq!(code.text.text, "value  \n[TOC]\t");
+            let tip = &doc.blocks[3];
+            assert!(matches!(tip.kind, BlockKind::Callout { .. }));
+            assert!(matches!(tip.children[0].kind, BlockKind::Todo { done: false }));
+            assert!(matches!(tip.children[1].kind, BlockKind::Todo { done: true }));
+        };
+        let mut doc = parse_file(src, "t", None);
+        check(&doc);
+        doc.blocks[2].children[0].text = RichText::plain("Edited");
+        let written = write_file(&doc, "", None);
+        assert!(written.contains("> 1. Edited"), "{written:?}");
+        let reopened = parse_file(&written, "t", None);
+        check(&reopened);
+        assert_eq!(write_file(&reopened, "", None), written);
     }
 
     /// What a page holds, as typed: an empty paragraph, a row of them, one of
@@ -3247,6 +3647,23 @@ mod tests {
     }
 
     #[test]
+    fn nested_list_head_edits_keep_hard_breaks_before_links_and_images() {
+        for end in ["\n", "\r\n"] {
+            for (marker, spaces, child) in [("- ", "  ", "[说明](<./My Documents/说明.md>)"), ("1. ", "   ", "![湖边|300](assets/a%20b.jpg)")] {
+                let src = format!("- 外层{end}  {marker}旧文{spaces}{end}      {child}{end}");
+                let edited = preserved(&src, |d| d.blocks[0].children[0].text = RichText::plain("新文"));
+                assert_eq!(edited, src.replace("旧文", "新文"));
+                let again = preserved(&edited, |d| d.blocks[0].text = RichText::plain("外层改"));
+                assert_eq!(again, edited.replace("外层", "外层改"));
+            }
+        }
+        for (gap, expected) in [(" \n", "\n"), ("  \n\n", "\n\n")] {
+            let src = format!("- 旧文{gap}    下段\n");
+            assert_eq!(preserved(&src, |d| d.blocks[0].text = RichText::plain("新文")), format!("- 新文{expected}    下段\n"));
+        }
+    }
+
+    #[test]
     fn an_edit_under_a_list_item_changes_its_own_line_only() {
         // Items over paragraphs and fenced code (with blank lines in it), set in by 4, by 3 and by a tab (#562).
         let file = "# 学习\n\n1. 第一步\n\n    先装好。\n\n    ```python\n    # 注释\n    print(1)\n\n    print(2)\n    ```\n\n2. 第二步\n\n    1. 整数\n\n        说明\n\n        ```python\n        x = 1\n\n        y = 2\n        ```\n\n    2. 字符串\n\n3. 三\n\n   三的说明\n\n- 点\n\n\t点的说明\n\n## 后面\n\n结尾。\n";
@@ -3335,6 +3752,32 @@ mod tests {
     }
 
     #[test]
+    fn deleting_a_line_does_not_fuse_lone_cr_with_the_next_blank_line() {
+        let body = "one\rremove\n\n__three__\n";
+        let edited = "one\n\n__three__\n";
+        let saved = mixed_endings(body, edited);
+        assert_eq!(saved, "one\r\r\n__three__\n");
+        assert_eq!(saved.replace("\r\n", "\n").replace('\r', "\n"), edited);
+        assert_eq!(mixed_endings(&saved, edited), saved);
+    }
+
+    #[test]
+    fn editing_one_paragraph_preserves_lone_cr_padding_and_hard_breaks() {
+        for end in ["", "\r", "\r\n", "\n", "\r \t", "\n\t\r\n"] {
+            let src = format!("first  \rsecond \\\r\nthird\n \t\rchange\r\n\r__last__  {end}");
+            assert_eq!(preserved(&src, |_| {}), src);
+            let edited = preserved(&src, |doc| {
+                let b = doc.blocks.iter_mut().find(|b| b.text.text == "change").unwrap();
+                b.text = RichText::plain("修改");
+            });
+            assert_eq!(edited, src.replace("change", "修改"));
+            assert_eq!(preserved(&edited, |_| {}), edited);
+        }
+        let src = "one\rtwo\rthree\r";
+        assert_eq!(preserved(src, |d| d.blocks[1].text = RichText::plain("TWO")), "one\rTWO\rthree\r");
+    }
+
+    #[test]
     fn html_images() {
         let src = "a\n\n<img src=\"img/a%20b.png\" width=\"240\">\n\n<img src=\"https://file.oss/image.png\" alt=\"\" width=\"auto\" height=\"auto\" >\n";
         let base = Path::new(if cfg!(windows) { "C:/notes" } else { "/notes" });
@@ -3344,6 +3787,34 @@ mod tests {
         }).collect();
         assert_eq!(imgs, [(base.join("img").join("a b.png"), Some(240.)), (PathBuf::from("https://file.oss/image.png"), None)]);
         assert_eq!(preserved(src, |_| {}), src);
+    }
+
+    #[test]
+    fn large_piece_matches_follow_inserted_and_deleted_paragraphs() {
+        let mut old = vec!["body"; 2100];
+        old[1] = "second";
+        old[1000] = "link";
+        let mut new = old.clone();
+        new[0] = "first";
+        new[2099] = "last";
+        new.splice(1000..1000, std::iter::repeat_n("added", 12));
+        for (before, after, from, to) in [(&old, &new, 1000, 1012), (&new, &old, 1012, 1000)] {
+            let matched = match_pieces(before, after);
+            assert_eq!(matched[to], Some(from));
+            assert_eq!(matched.iter().flatten().count(), 2098);
+            assert!(matched.iter().flatten().copied().is_sorted());
+            assert!(matched.iter().enumerate().all(|(j, m)| m.is_none_or(|i| before[i] == after[j])));
+        }
+    }
+
+    #[test]
+    fn distant_edits_keep_unrelated_breaks_and_spaced_links_in_long_files() {
+        let src = format!("start\r\n\r\n{}甲  \r\n__乙__\n \t\r\n[local](<./My Documents/example.md>)\n丙\r\n\r\nend", "plain\n".repeat(2000));
+        let edited = preserved(&src, |d| {
+            d.blocks.first_mut().unwrap().text = RichText::plain("first");
+            d.blocks.last_mut().unwrap().text = RichText::plain("last");
+        });
+        assert_eq!(edited, src.replace("start", "first").replace("end", "last"));
     }
 
     /// Only what changed is rewritten: other blocks keep their own syntax
@@ -4170,6 +4641,35 @@ mod tests {
         }
         // with front matter of its own, a divider is `---` as ever
         assert!(write_file(&doc, "---\nx: 1\n---\n", None).starts_with("---\nx: 1\n---\n---\n"));
+    }
+
+    #[test]
+    fn editing_properties_keeps_mixed_front_matter_delimiters() {
+        for disk in ["---\r\na: 1\r\n---\n\n", "---\na: 1\n---\r\n\r\n", "---\na: 1\n---  \n\n", "---\r\na: 1\r\n---"] {
+            let yaml = front_yaml(disk).replace("a: 1", "a: 2");
+            assert_eq!(framed_front(&yaml, disk), disk.replace("a: 1", "a: 2"));
+        }
+        assert_eq!(framed_front("a: 2", "---\r\n---\n"), "---\r\na: 2\r\n---\n");
+    }
+
+    #[test]
+    fn lone_cr_after_front_matter_does_not_add_a_blank_line_on_save() {
+        for front in ["---\na: 1\n---\n\r", "---\r\na: 1\r\n---\r\n\r"] {
+            let original = format!("{front}word\n");
+            assert_eq!(preserved(&original, |_| {}), original);
+            let edited = preserved(&original, |doc| doc.blocks[0].text = RichText::plain("UPDATED"));
+            assert_eq!(edited, format!("{front}UPDATED\n"));
+            assert_eq!(preserved(&edited, |_| {}), edited);
+        }
+    }
+
+    #[test]
+    fn front_matter_without_a_final_newline_separates_new_text() {
+        for nl in ["\n", "\r\n"] {
+            let front = format!("---{nl}a: 1{nl}---");
+            let doc = parse_file("body\n", "Note", None);
+            assert_eq!(write_file(&doc, &front, None), format!("{front}{nl}body\n"));
+        }
     }
 
     #[test]
