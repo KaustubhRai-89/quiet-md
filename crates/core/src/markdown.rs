@@ -1186,7 +1186,14 @@ pub fn wiki_images(blocks: &mut [Block], page_dir: &Path, root: Option<&Path>) {
     });
     let mut by_name: Option<std::sync::Arc<Names>> = None;
     wiki_walk(blocks, &mut |name| {
-        let p = Path::new(name);
+        // `/folder/a.png` is Obsidian's path from the vault's root, unless such a file is on the disk.
+        let rooted = name.strip_prefix('/').filter(|_| !Path::new(name).fs_is_file());
+        if let Some(f) = rooted.and_then(|r| Some(vault?.join(r))).filter(|f| f.fs_is_file()) { return Some(f) }
+        let p = Path::new(rooted.unwrap_or(name));
+        // Explicit relative paths belong to this page, never to another folder's namesake.
+        if p.components().any(|c| matches!(c, std::path::Component::CurDir | std::path::Component::ParentDir)) || p.fs_is_absolute() {
+            return Some(page_dir.join(p)).filter(|f| f.fs_is_file());
+        }
         let found = [Some(page_dir), attachments.as_deref(), vault].into_iter().flatten().map(|d| d.join(p)).find(|p| p.fs_is_file());
         found.or_else(|| {
             let v = vault?;
@@ -1195,20 +1202,24 @@ pub fn wiki_images(blocks: &mut [Block], page_dir: &Path, root: Option<&Path>) {
             // A name the folders a person sees have nothing for is looked for
             // in the hidden ones (#227); one they do have stays decided by
             // them, so a copy in `.cache` cannot make it ambiguous.
-            match names.get(&key) {
-                Some(all) => shortest(all),
-                None => shortest(hidden_names(v).get(&key)?),
-            }
+            let tail = p.parent().filter(|dir| !dir.as_os_str().is_empty()).map(|dir| PathBuf::from(dir.to_string_lossy().to_lowercase()));
+            let matches = |file: &&PathBuf| tail.as_ref().is_none_or(|tail| {
+                file.strip_prefix(v).ok().and_then(Path::parent).is_some_and(|dir| Path::new(&dir.to_string_lossy().to_lowercase()).ends_with(tail))
+            });
+            let mut visible = names.get(&key).into_iter().flatten().filter(matches).peekable();
+            if visible.peek().is_some() { return shortest(visible) }
+            shortest(hidden_names(v).get(&key)?.iter().filter(matches))
         })
     });
 }
 
-/// Of files with one name, the one with the fewest folders above it; none on a tie.
-fn shortest(all: &[PathBuf]) -> Option<PathBuf> {
+/// Of matching files, the one with the fewest folders above it; none on a tie.
+fn shortest<'a>(all: impl Iterator<Item = &'a PathBuf> + Clone) -> Option<PathBuf> {
     let depth = |p: &PathBuf| p.components().count();
-    let min = all.iter().map(depth).min()?;
-    let mut at = all.iter().filter(|p| depth(p) == min);
-    match (at.next(), at.next()) { (Some(one), None) => Some(one.clone()), _ => None }
+    let min = all.clone().map(depth).min()?;
+    let mut at = all.filter(|p| depth(p) == min);
+    // The minute-old index can outlive a moved picture. Keep its Wiki text in that case.
+    match (at.next(), at.next()) { (Some(one), None) if one.fs_is_file() => Some(one.clone()), _ => None }
 }
 
 fn wiki_walk(blocks: &mut [Block], find: &mut dyn FnMut(&str) -> Option<PathBuf>) {
@@ -4841,6 +4852,75 @@ mod tests {
 
     /// `![[a.png]]`, as Obsidian and its exports write it: beside the page,
     /// in the vault's attachment folder, or by a name only one file has.
+    #[test]
+    fn wiki_image_lookup_respects_the_named_folder() {
+        let root = crate::vfs::TestDir::new("fdl-qualified");
+        let notes = root.join("notes");
+        crate::vfs::create_dir_all(root.join(".obsidian")).unwrap();
+        for d in ["notes", "other", "book/Maps", "book/Else", "more/Else", ".hidden/Photos"] {
+            crate::vfs::create_dir_all(root.join(d)).unwrap();
+            crate::vfs::write(root.join(d).join("lake.png"), b"png").unwrap();
+        }
+        let src = "![[maps/lake.png|200]]\n\n![[missing/lake.png]]\n\n![[./other/lake.png]]\n\n![[Else/lake.png]]\n\n![[Photos/lake.png]]\n\n![[lake.png]]\n\n![[../other/lake.png]]\n\n![[aps/lake.png]]\n";
+        let mut doc = parse_file(src, "page", Some(&notes));
+        wiki_images(&mut doc.blocks, &notes, None);
+        let picture = |i: usize, file: &str| assert!(matches!(&doc.blocks[i].kind, BlockKind::Image { src, .. } if Path::new(src) == root.join(file)), "{:?}", doc.blocks[i]);
+        picture(0, "book/Maps/lake.png");
+        assert!(matches!(doc.blocks[0].kind, BlockKind::Image { width: Some(200.), .. }));
+        assert_eq!(doc.blocks[1].text.text, "![[missing/lake.png]]");
+        assert_eq!(doc.blocks[2].text.text, "![[./other/lake.png]]");
+        assert_eq!(doc.blocks[3].text.text, "![[Else/lake.png]]");
+        picture(4, ".hidden/Photos/lake.png");
+        picture(5, "notes/lake.png");
+        assert!(matches!(&doc.blocks[6].kind, BlockKind::Image { src, .. } if Path::new(src) == notes.join("../other/lake.png")));
+        assert_eq!(doc.blocks[7].text.text, "![[aps/lake.png]]");
+        let opts = Options { wiki: Some((&notes, None)), original: Some(src), dir: Some(&notes), ..Default::default() };
+        assert_eq!(write_file_with(&doc, "", &opts).text, src);
+        doc.blocks.push(Block::new(BlockKind::Text, RichText::plain("正文更新")));
+        let after = write_file_with(&doc, "", &opts).text;
+        assert_eq!(after, format!("{src}\n正文更新\n"));
+        let mut again = parse_file(&after,"page",Some(&notes));
+        wiki_images(&mut again.blocks,&notes,None);
+        assert!(matches!(&again.blocks[0].kind,BlockKind::Image { src, .. } if Path::new(src) == root.join("book/Maps/lake.png")));
+        assert_eq!(again.blocks[1].text.text,"![[missing/lake.png]]");
+    }
+
+    #[test]
+    fn a_wiki_picture_can_be_named_from_the_vaults_root() {
+        let root = crate::vfs::TestDir::new("fdl-wiki-rooted");
+        let notes = root.join("notes");
+        for d in ["Maps", "notes/Maps"] {
+            crate::vfs::create_dir_all(root.join(d)).unwrap();
+            crate::vfs::write(root.join(d).join("lake.png"), b"png").unwrap();
+        }
+        let source = "![[/Maps/lake.png]]\n\n![[/None/lake.png]]\n";
+        let mut doc = parse_file(source, "page", Some(&notes));
+        wiki_images(&mut doc.blocks, &notes, Some(&root));
+        assert!(matches!(&doc.blocks[0].kind, BlockKind::Image { src, .. } if Path::new(src) == root.join("Maps/lake.png")), "{:?}", doc.blocks[0]);
+        assert_eq!(doc.blocks[1].text.text, "![[/None/lake.png]]");
+        let opts = Options { wiki: Some((&notes, Some(&root))), original: Some(source), dir: Some(&notes), ..Default::default() };
+        assert_eq!(write_file_with(&doc, "", &opts).text, source);
+    }
+
+    #[test]
+    fn wiki_image_lookup_keeps_the_reference_after_a_cached_file_disappears() {
+        let root = crate::vfs::TestDir::new("fdl-wiki-missing");
+        let image = root.join("book/maps/lake.png");
+        crate::vfs::create_dir_all(image.parent().unwrap()).unwrap();
+        crate::vfs::write(&image, b"png").unwrap();
+        let source = "![[maps/lake.png|200]]";
+        let read = || {
+            let mut doc = parse_file(source, "page", Some(&root));
+            wiki_images(&mut doc.blocks, &root, Some(&root));
+            doc
+        };
+        assert!(matches!(read().blocks[0].kind, BlockKind::Image { .. }));
+        crate::vfs::remove_file(&image).unwrap();
+        assert_eq!(read().blocks[0].text.text, source);
+        crate::vfs::write(&image, b"png").unwrap();
+        assert!(matches!(read().blocks[0].kind, BlockKind::Image { width: Some(200.), .. }));
+    }
+
     #[test]
     fn wiki_embeds_become_pictures_when_the_file_is_there() {
         let root = crate::vfs::TestDir::new("fdl-embed");
