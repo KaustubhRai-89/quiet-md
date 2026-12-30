@@ -24,6 +24,7 @@ use crate::disk::{Flush, hold_dataless, in_cloud, not_written, placeholder_only,
 use crate::disk::sync_file;
 #[cfg(test)]
 use crate::disk::SYNCED_WRITES;
+use crate::asset_users::{decoded, reference_key, reference_spellings};
 use crate::doc_kind::{DocKind, is_code_name, is_listed_name, is_pdf_name, read_only_name};
 use crate::library_paths::FORMAT;
 use crate::links;
@@ -206,6 +207,12 @@ impl Meta {
     pub(crate) fn take_star(&mut self) { if self.starred > 0 { if !self.pinned { self.pinned_at = self.starred; } self.pinned = true; self.starred = 0; } }
 }
 
+
+// An embedded SQLite file opens by path, even under a conventional database
+// extension that does not make it a standalone page in the sidebar.
+fn embedded_table_file(p: &Path) -> bool {
+    table_file(p) || p.extension().is_some_and(|e| e.eq_ignore_ascii_case("db") || e.eq_ignore_ascii_case("sqlite3"))
+}
 
 /// A 数据表 file, by its name.
 fn table_file(p: &Path) -> bool { p.file_name().and_then(|n| n.to_str()).and_then(DocKind::of_name).is_some_and(|k| k.0 == DocKind::Table) }
@@ -862,30 +869,6 @@ pub struct OutsideMerge {
     pub by: String,
 }
 
-/// A page's text with the ways a file name is written undone: Markdown
-/// percent-encodes (`%20` for a space) and may backslash-escape punctuation
-/// (`a\_b.png`), DocxXML escapes (`&amp;` for `&`), and none of it is the name
-/// on disk. Deliberately loose — a name that only appears in prose keeps its
-/// file, which costs nothing and loses nothing. Lossy where
-/// `crate::paths::percent_decode` gives up: one `%C4%E3` that is not UTF-8 (a
-/// GBK link) must not leave the rest of the page undecoded.
-fn decoded(text: &str) -> String {
-    let unescaped = text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&");
-    let b = unescaped.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        let hex = |at: usize| b.get(at).and_then(|&c| (c as char).to_digit(16)).map(|d| d as u8);
-        match (b[i], hex(i + 1), hex(i + 2), b.get(i + 1)) {
-            (b'%', Some(h), Some(l), _) => { out.push(h << 4 | l); i += 3 }
-            (b'\\', _, _, Some(&c)) if c.is_ascii_punctuation() => { out.push(c); i += 2 }
-            (c, ..) => { out.push(c); i += 1 }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-
 fn with_suffix(path: &std::path::Path, suffix: &str) -> PathBuf {
     let mut p = path.as_os_str().to_owned();
     p.push(suffix);
@@ -1245,10 +1228,12 @@ impl Store {
         /// The pages under `dir`; a scan that could not see them all is refused. The folders it went through go to `dirs`.
         fn scan(dir: &Path, out: &mut Vec<PathBuf>, dirs: &mut Vec<PathBuf>) -> Result<()> {
             // Every file that may be a page is read, ours or not: nothing in use is offered.
-            let found = layout::scan(dir, &mut |_, _, _, _| true);
+            let found = layout::scan_for_assets(dir);
             if found.partial { anyhow::bail!("a folder under {} could not be read", dir.display()) }
             if let Some(p) = found.pending.first() { anyhow::bail!("{} is not downloaded from iCloud", dir.join(p).display()) }
             out.extend(found.docs.iter().map(|rel| dir.join(rel)));
+            // A sync may remove a page but leave its only recoverable copy.
+            out.extend(found.backups.into_iter().flatten().map(|rel| dir.join(rel)));
             dirs.extend(found.dirs.iter().chain(&found.empty).map(|rel| dir.join(rel)));
             Ok(())
         }
@@ -1262,23 +1247,36 @@ impl Store {
         let docs = if flat { root.join("docs") } else { root.clone() };
         let (mut pages, mut dirs): (Vec<PathBuf>, Vec<PathBuf>) = (vec![], vec![]);
         scan(&docs, &mut pages, &mut dirs)?;
-        pages.extend(pages.clone().iter().map(|p| with_suffix(p, ".bak")));
+        // An outside page's backup can still be restored. Include it in the same
+        // pass, even when only the backup or an iCloud placeholder remains.
+        let mut outside_dirs = vec![];
+        for p in &outside {
+            if p.fs_is_dir() { scan(p, &mut pages, &mut outside_dirs)? }
+            else if p.fs_is_file() || p.parent().is_some_and(|d| d.fs_is_dir()) {
+                // An individual file bypasses the directory scan. A local copy can
+                // coexist with a pending copy under the same name during sync.
+                for path in [p.clone(), with_suffix(p, ".bak")] {
+                    if crate::disk::placeholder(&path).is_some_and(|cloud| cloud.fs_exists()) { anyhow::bail!("{} is not downloaded from iCloud", path.display()) }
+                }
+                pages.push(p.clone())
+            }
+            else { anyhow::bail!("{} cannot be reached", p.display()) }
+        }
+        for i in 0..pages.len() {
+            if !pages[i].extension().is_some_and(|e| e == "bak") { pages.push(with_suffix(&pages[i], ".bak")); }
+        }
         walk(&if flat { root.join("trash") } else { internal.join("trash") }, &mut pages)?;
         walk(&internal.join("history"), &mut pages)?;
         walk(&internal.join("history-trash"), &mut pages)?;
+        // Markdown replies and current snapshots use .quiet even in a flat library.
+        walk(&root.join(INTERNAL).join(COMMENTS), &mut pages)?;
+        if flat { for sub in ["history", "history-trash"] { walk(&root.join(INTERNAL).join(sub), &mut pages)?; } }
         // A top-level folder nested in this one, or holding it, shares pages with it (workspaces.md
         // 2.6): a page deleted or saved through that one has its copy in that one's 回收站 and history.
         let library = |d: &Path| d.join(INTERNAL).join("format.json").fs_is_file();
         let mut others: Vec<PathBuf> = if flat { vec![] } else { dirs.drain(..).filter(|d| library(d)).collect() };
         if !flat { others.extend(root.ancestors().skip(1).filter(|d| library(d)).map(Path::to_path_buf)); }
-        for lib in &others { for sub in ["trash", "history", "history-trash"] { walk(&lib.join(INTERNAL).join(sub), &mut pages)?; } }
-        for p in &outside {
-            if p.fs_is_dir() { scan(p, &mut pages, &mut dirs)? }
-            else if p.fs_is_file() { pages.push(p.clone()) }
-            // A 本机文件 deleted where it was is gone; with its folder gone too it may be on a disk not attached.
-            else if !p.parent().is_some_and(|d| d.fs_is_dir()) { anyhow::bail!("{} cannot be reached", p.display()) }
-        }
-
+        for lib in &others { for sub in ["trash", "history", "history-trash", COMMENTS] { walk(&lib.join(INTERNAL).join(sub), &mut pages)?; } }
         // An entry that cannot be read is skipped: it is then never offered.
         let mut sizes: Vec<(String, u64)> = vec![];
         // The top-level folder's asset folder, then each page's own (`工作/周报.assets/`, store/doc_assets.rs),
@@ -1309,12 +1307,12 @@ impl Store {
             }
             if !meta.is_file() { continue }
             if name.starts_with('.') {
-                if name.ends_with(".sqlite.icloud") { anyhow::bail!("{name} is not downloaded from iCloud") }
+                if name.strip_suffix(".icloud").is_some_and(|n| embedded_table_file(Path::new(n))) { anyhow::bail!("{name} is not downloaded from iCloud") }
                 continue
             }
             // An embedded 数据表 is read like a page (its attachments are here
             // too); SQLite's own files beside one are never offered.
-            if name.ends_with(".sqlite") { pages.push(e.path()) }
+            if embedded_table_file(Path::new(&name)) { pages.push(e.path()) }
             if ["-journal", "-wal", "-shm"].iter().any(|s| name.ends_with(s)) { continue }
             sizes.push((format!("{prefix}{name}"), meta.len()));
         }
@@ -1325,16 +1323,20 @@ impl Store {
         let key = |name: &str| -> String {
             let parts: Vec<&str> = name.split('/').collect();
             let n = parts.len();
-            if n >= 3 && parts[n - 3] == "files" { parts[n - 2].to_string() } else { parts[n - 1].to_string() }
+            reference_key(if n >= 3 && parts[n - 3] == "files" { parts[n - 2] } else { parts[n - 1] })
         };
         let mut used = std::collections::HashSet::new();
-        // An open editor's sources are paths (`.assets/a b.png`), already in the
-        // form the block holds them; a name is what the asset folder lists, and
-        // an attachment's folder its `<id>`.
+        // Preserve both a literal file name and the URL spelling of an unsaved link.
+        // Split before decoding: a %23 in the name is not a fragment.
         for src in &live {
-            for written in [src.clone(), decoded(src)] {
-                let p = Path::new(&written);
-                for n in [p.file_name(), p.parent().and_then(Path::file_name)].into_iter().flatten().filter_map(|n| n.to_str()) { used.insert(n.to_string()); }
+            let path = src.split(['?', '#']).next().unwrap_or(src);
+            // Resolve Windows separators before unescaping a leading
+            // punctuation mark in a URL-encoded file name.
+            let windows = path.contains('\\') && path.contains('%');
+            let normalized = windows.then(|| decoded(&path.replace('\\', "/")));
+            for written in [src.clone(), path.to_owned(), decoded(src), decoded(path)].into_iter().chain(normalized) {
+                if let Some(n) = Path::new(&written).file_name().and_then(|n| n.to_str()) { used.insert(reference_key(n)); }
+                for part in written.rsplit(['/', '\\']).take(2) { used.insert(reference_key(part)); }
             }
         }
         let needles: Vec<String> = { let mut v: Vec<String> = sizes.iter().map(|(n, _)| key(n)).collect(); v.sort(); v.dedup(); v };
@@ -1345,6 +1347,16 @@ impl Store {
         // `.DS_Store`) are replaced, which cannot hide a name that is.
         pages.sort();
         pages.dedup();
+        let mark = |text: String, used: &mut std::collections::HashSet<String>| {
+            let text = reference_key(&text);
+            let mut loose: Option<String> = None;
+            for name in &needles {
+                if used.contains(name) { continue }
+                if text.contains(name.as_str()) { used.insert(name.clone()); continue }
+                let loose = loose.get_or_insert_with(|| reference_key(&reference_spellings(&text)));
+                if loose.contains(name.as_str()) { used.insert(name.clone()); }
+            }
+        };
         for page in &pages {
             if needles.iter().all(|name| used.contains(name)) { break }
             if !page.fs_is_file() {
@@ -1353,13 +1365,32 @@ impl Store {
             }
             if page.to_string_lossy().ends_with(".icloud") { anyhow::bail!("{} is not downloaded from iCloud", page.display()) }
             let bytes = crate::vfs::read(page).with_context(|| format!("reading {}", page.display()))?;
-            let text = if bytes.starts_with(b"SQLite format 3\0") { table_text(page)? } else { String::from_utf8_lossy(&bytes).into_owned() };
-            let mut loose: Option<String> = None;
-            for name in &needles {
-                if used.contains(name) || text.contains(name.as_str()) { used.insert(name.clone()); continue }
-                let loose = loose.get_or_insert_with(|| decoded(&text));
-                if loose.contains(name.as_str()) { used.insert(name.clone()); }
-            }
+            let text = if bytes.starts_with(b"SQLite format 3\0") { table_text(page)? } else { crate::asset_users::reference_text(&bytes).into_owned() };
+            mark(text, &mut used);
+        }
+        for lib in std::iter::once(&root).chain(&others) {
+            if needles.iter().all(|name| used.contains(name)) { break }
+            let history = crate::objects::Objects::at(lib, &lib.join(INTERNAL), "", "");
+            history.visit_versions(|rel| {
+                let name = rel.rsplit('/').next().unwrap_or(rel);
+                crate::doc_kind::is_listed_name(name.strip_suffix(".bak").unwrap_or(name)) || embedded_table_file(Path::new(name))
+            }, |bytes| {
+                let text = if bytes.starts_with(b"SQLite format 3\0") {
+                    // Read complete values (including overflow pages) with the same
+                    // read-only SQLite scanner as a snapshot on disk.
+                    let dir = crate::vfs::temp_dir().join(format!("quiet-version-{}", uuid::Uuid::new_v4()));
+                    #[cfg(unix)]
+                    { use std::os::unix::fs::DirBuilderExt; std::fs::DirBuilder::new().mode(0o700).create(&dir)?; }
+                    #[cfg(not(unix))]
+                    crate::vfs::create_dir(&dir)?;
+                    let path = dir.join("version.sqlite");
+                    let result = crate::vfs::write(&path, bytes).map_err(anyhow::Error::from).and_then(|_| table_text(&path));
+                    crate::vfs::remove_dir_all(dir)?;
+                    result?
+                } else { crate::asset_users::reference_text(bytes).into_owned() };
+                mark(text, &mut used);
+                Ok(())
+            })?;
         }
         sizes.retain(|(name, _)| !used.contains(&key(name)));
         sizes.sort();
@@ -1413,12 +1444,12 @@ impl Store {
         for rel in &found.docs {
             if offered.iter().all(|(n, _)| used.contains(&key(n))) { break }
             let Ok(bytes) = crate::vfs::read(root.join(rel)) else { continue };
-            let text = String::from_utf8_lossy(&bytes);
+            let text = crate::asset_users::reference_text(&bytes);
             let mut loose: Option<String> = None;
             for (n, _) in &offered {
                 let k = key(n);
                 if used.contains(&k) { continue }
-                if text.contains(k.as_str()) || loose.get_or_insert_with(|| decoded(&text)).contains(k.as_str()) { used.insert(k); }
+                if text.contains(k.as_str()) || loose.get_or_insert_with(|| reference_spellings(&text)).contains(k.as_str()) { used.insert(k); }
             }
         }
         Ok(offered.into_iter().filter(|(n, _)| used.contains(&key(n))).collect())
@@ -5953,6 +5984,12 @@ mod tests {
         std::fs::write(d.join("assets/trash-only.png"), b"123").unwrap();
         std::fs::write(d.join("assets/lonely.png"), b"1234567").unwrap();
         std::fs::write(d.join("assets/.hidden.png"), b"1").unwrap();
+        for sub in ["history", "history-trash"] {
+            let history = d.join(".quiet").join(sub).join("a");
+            std::fs::create_dir_all(&history).unwrap();
+            std::fs::write(history.join("1.xml"), format!(r#"<img src="assets/{sub}.png"/>"#)).unwrap();
+            std::fs::write(d.join("assets").join(format!("{sub}.png")), b"x").unwrap();
+        }
         let unused = Store::unused_assets_at(d.to_path_buf(), vec![], vec![]).unwrap();
         assert_eq!(unused, vec![("lonely.png".to_string(), 7)]);
         assert_eq!(Store::remove_unused_assets(&d, &unused.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>()), 1);
@@ -11891,6 +11928,159 @@ mod tests {
     }
 
     #[test]
+    fn unused_assets_protect_utf16_pages_and_backups() {
+        let lib = Lib::new("sweep-utf16");
+        for name in ["page image.png", "旧图.png", "orphan.png"] { asset(&lib, name); }
+        let wide = |text: &str, le: bool| std::iter::once(0xfeff).chain(text.encode_utf16())
+            .flat_map(|u| if le { u.to_le_bytes() } else { u.to_be_bytes() }).collect::<Vec<_>>();
+        crate::vfs::write(lib.0.join("page.md"), wide("![](.assets/page%20image.png)", true)).unwrap();
+        crate::vfs::write(lib.0.join("page.md.bak"), wide("![](.assets/旧图.png)", false)).unwrap();
+        assert_eq!(spare_assets(&lib, vec![]), ["orphan.png"]);
+    }
+
+    #[test]
+    fn unused_assets_keep_cross_device_names_and_live_links() {
+        let lib = Lib::new("sweep-portable");
+        for name in ["Café.png", "Lake #1.PNG", "live.png", "spare.png"] { asset(&lib, name); }
+        page_at(&lib, "note.md", "![](.assets/cafe%CC%81.PNG)");
+        page_at(&lib, "note.assets/files/AB123/report.pdf", "pdf");
+        let live = vec![r"C:\Notes\.assets\LIVE.PNG".into(), "../.assets/Lake%20%231.png?x=1".into(),
+            "../note.assets/files/ab123/report.pdf".into()];
+        assert_eq!(spare_assets(&lib, live), ["spare.png"]);
+        assert_eq!(spare_assets(&lib, vec![]), ["Lake #1.PNG", "live.png", "note.assets/files/AB123/report.pdf", "spare.png"]);
+    }
+
+    #[test]
+    fn unused_assets_keep_a_database_referenced_only_by_an_orphan_backup() {
+        let lib = Lib::new("sweep-orphan-backup");
+        for name in ["spare.png", "photo.png"] { asset(&lib, name); }
+        page_at(&lib, "nested/.plan.xml.bak.icloud", "bplist00");
+        assert!(Store::unused_assets_at(lib.0.to_path_buf(), vec![], vec![]).is_err());
+        crate::vfs::remove_file(lib.0.join("nested/.plan.xml.bak.icloud")).unwrap();
+        page_at(&lib, "nested/plan.xml.bak", r#"<datatable src=".assets/tasks.sqlite"/>"#);
+        page_at(&lib, "nested/log.md.bak", "![](../.assets/photo.png)");
+        let path = crate::library_paths::assets_in(&lib.0).join("tasks.sqlite");
+        crate::table::sqlite::create(&path, &crate::table::Base::blank_named(0, "Tasks", "Name")).unwrap();
+        assert_eq!(spare_assets(&lib, vec![]), ["spare.png"]);
+        crate::vfs::remove_file(lib.0.join("nested/plan.xml.bak")).unwrap();
+        assert_eq!(spare_assets(&lib, vec![]), ["spare.png", "tasks.sqlite"]);
+    }
+
+    #[test]
+    fn unused_assets_release_a_synced_picture_only_after_the_last_recoverable_copy() {
+        let lib = Lib::new("sweep-last-copy");
+        asset(&lib, "trip.png");
+        asset(&lib, "spare.png");
+        page_at(&lib, "trip.md", "picture removed on another device");
+        let old = "![](.assets/trip.png)";
+        let trash = ".quiet/trash/trip.md";
+        let history = ".quiet/history-trash/trip/1.md";
+        page_at(&lib, trash, old);
+        page_at(&lib, history, old);
+        assert_eq!(spare_assets(&lib, vec![]), ["spare.png"]);
+        crate::vfs::remove_file(lib.0.join(trash)).unwrap();
+        assert_eq!(spare_assets(&lib, vec![]), ["spare.png"]);
+        crate::vfs::remove_file(lib.0.join(history)).unwrap();
+        assert_eq!(spare_assets(&lib, vec![]), ["spare.png", "trip.png"]);
+    }
+
+    #[test]
+    fn unused_assets_keep_outside_backups_and_refuse_pending_pages() {
+        let lib = Lib::new("sweep-outside-backups");
+        let out = Lib::new("sweep-outside-sources");
+        for name in ["single.png", "nested.png", "deleted.png", "spare.png"] { asset(&lib, name); }
+        page_at(&out, "single.md", "edited");
+        page_at(&out, "single.md.bak", "![](/x/.assets/single.png)");
+        page_at(&out, "dir/sub/n.md", "edited");
+        page_at(&out, "dir/sub/n.md.bak", "![](/x/.assets/nested.png)");
+        page_at(&out, "gone.md.bak", "![](/x/.assets/deleted.png)");
+        let outside = vec![out.0.join("single.md"), out.0.join("dir"), out.0.join("gone.md")];
+        let sweep = || Store::unused_assets_at(lib.0.to_path_buf(), vec![], outside.clone());
+        assert_eq!(sweep().unwrap(), vec![("spare.png".to_owned(), 3)]);
+        page_at(&out, ".single.md.bak.icloud", "bplist00");
+        assert!(sweep().is_err());
+        crate::vfs::remove_file(out.0.join(".single.md.bak.icloud")).unwrap();
+        page_at(&out, ".gone.md.icloud", "bplist00");
+        assert!(sweep().is_err());
+    }
+
+    #[test]
+    fn unused_assets_refuse_pending_embedded_tables_regardless_of_case() {
+        let lib = Lib::new("sweep-pending-table");
+        asset(&lib, "picture.png");
+        for ext in ["SQLITE", "Db", "SQLite3"] {
+            let rel = format!(".assets/.plan.{ext}.icloud");
+            page_at(&lib, &rel, "bplist00");
+            assert!(Store::unused_assets_at(lib.0.to_path_buf(), vec![], vec![]).is_err());
+            crate::vfs::remove_file(lib.0.join(rel)).unwrap();
+        }
+    }
+
+    #[test]
+    fn unused_assets_keep_visible_object_versions_until_hidden() {
+        let lib = Lib::new("sweep-objects");
+        for name in ["old image.png", "spare.png"] { asset(&lib, name); }
+        let history = crate::objects::Objects::at(&lib.0, &lib.0.join(INTERNAL), "desk", "Desk");
+        let id = history.record(&[("a.md".into(), Some(b"![](.assets/old%20image.png)".to_vec()))], &|_| String::new(), 1000).unwrap().unwrap();
+        history.record(&[("a.md".into(), Some(b"now".to_vec()))], &|_| String::new(), 1001 + crate::objects::WINDOW_MS).unwrap();
+        assert_eq!(spare_assets(&lib, vec![]), ["spare.png"]);
+        let sha = crate::hash::blob_sha(b"![](.assets/old%20image.png)");
+        let blob = lib.0.join(".quiet/objects").join(&sha[..2]).join(&sha[2..]);
+        crate::vfs::set_dataless(&blob, true);
+        let pending = Store::unused_assets_at(lib.0.to_path_buf(), vec![], vec![]);
+        crate::vfs::set_dataless(&blob, false);
+        assert!(pending.is_err());
+        history.hide(&id, "a.md").unwrap();
+        assert_eq!(spare_assets(&lib, vec![]), ["old image.png", "spare.png"]);
+        page_at(&lib, ".quiet/objects/heads/.other.json.icloud", "bplist00");
+        assert!(Store::unused_assets_at(lib.0.to_path_buf(), vec![], vec![]).is_err());
+    }
+
+    #[test]
+    fn unused_assets_keep_encoded_orphan_links_and_closed_markdown_replies() {
+        let lib = Lib::new("sweep-encoded-replies");
+        for name in ["old 图.png", "only comment.png", "spare.png"] { asset(&lib, name); }
+        page_at(&lib, "note.xml.bak", r#"<img src=".assets/old&#32;&#x56FE;.png"/>"#);
+        page_at(&lib, ".quiet/comments/device/doc.json", r#"{"v":1,"threads":[{"id":"t","quote":["x",1],"replies":[{"id":"r","author":"A","at":1,"text":["<a href=\".assets/only%20comment.png\">x</a>",1]}]}]}"#);
+        assert_eq!(spare_assets(&lib, vec![]), ["spare.png"]);
+        page_at(&lib, ".quiet/comments/device/.pending.json.icloud", "bplist00");
+        assert!(Store::unused_assets_at(lib.0.to_path_buf(), vec![], vec![]).is_err());
+    }
+
+    #[test]
+    fn unused_assets_keep_json_escaped_board_pictures() {
+        let lib = Lib::new("sweep-board-escapes");
+        for name in ["图表🌊.png", "图 1.png", "图%201.png", "spare.png"] { asset(&lib, name); }
+        #[cfg(unix)]
+        for name in ["图\"plan\"%20.png", "table\t1.png"] { asset(&lib, name); }
+        page_at(&lib, "Report.excalidraw", r#"{"type":"excalidraw","version":2,"elements":[],"files":{
+            "c":{"path":".assets/\u56fe\"plan\"%20.png"},
+            "d":{"path":".assets/table\t1.png"},
+            "a":{"path":".assets/\u56fe\u8868\ud83c\udf0a.png"},
+            "b":{"path":".assets/\u56FE%201.png"}}}"#);
+        assert_eq!(spare_assets(&lib, vec![]), ["spare.png"]);
+    }
+
+    #[test]
+    fn unused_assets_keep_windows_paths_with_encoded_leaf() {
+        let lib = Lib::new("sweep-windows-encoded");
+        for name in ["图.png", "_新 图.png", "新.png", "spare.png"] { asset(&lib, name); }
+        page_at(&lib, "note.md", r"![](.assets\%E5%9B%BE.png)");
+        let live = vec![r".assets\_新%20图.png?rev=1".into(), r".assets\%E6%96%B0.png".into()];
+        assert_eq!(spare_assets(&lib, live), ["spare.png"]);
+    }
+
+    #[test]
+    fn unused_assets_keep_quoted_literal_percent_names() {
+        let lib = Lib::new("sweep-quoted-percent");
+        for name in ["R&D%20.png", "R&D .png", "a_b%41.png", "live%20.png", "lake 1.png", "lake%201.png", "图.png", "spare.png"] { asset(&lib, name); }
+        page_at(&lib, "report.xml", r#"<img src=".assets/R&amp;D%20.png"/>"#);
+        page_at(&lib, "table.md", r#"<img src=".assets/lake&#37;201.png"/><img src=".assets/&#x25;E5&#37;9B&#37;BE.png"/>"#);
+        page_at(&lib, "note.md", r"![](.assets/a\_b%41.png)");
+        assert_eq!(spare_assets(&lib, vec![".assets/live%20.png?rev=2".into()]), ["spare.png"]);
+    }
+
+    #[test]
     fn unused_assets_match_names_the_way_they_are_written() {
         let lib = Lib::new("sweep-names");
         asset(&lib, "1a2b-Screen Shot 2026-11-17 at 10.00.png");
@@ -11992,6 +12182,12 @@ mod tests {
         page_at(&lib, "page.xml", "<title>P</title>\n<table src=\".assets/t.sqlite\"/>");
         crate::vfs::create_dir_all(lib.0.join(".quiet/history/x")).unwrap();
         crate::table::sqlite::create(&lib.0.join(".quiet/history/x/1700000000000-0000abcd.sqlite"), &base("in-version.png")).unwrap();
+        asset(&lib, "in-object.png");
+        let path = lib.0.join("prior.sqlite");
+        crate::table::sqlite::create(&path, &base("in-object.png")).unwrap();
+        let history = crate::objects::Objects::at(&lib.0, &lib.0.join(INTERNAL), "desk", "Desk");
+        history.record(&[("表.sqlite".into(), Some(crate::vfs::read(&path).unwrap()))], &|_| String::new(), 1000).unwrap();
+        crate::vfs::remove_file(path).unwrap();
         assert_eq!(spare_assets(&lib, vec![]), ["spare.png"]);
     }
 
