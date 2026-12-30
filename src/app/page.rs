@@ -268,8 +268,8 @@ impl Workspace {
                 }
             }
             Act::CopyPath { id, rel } => { self.close_doc_menu(cx); crate::copy_path::copy(&id, rel, window, cx); }
-            Act::Print(id) => { self.close_menus(); let d = self.page_now(&id, cx); crate::export::print(d, window, cx) }
-            Act::Pdf(id) => { self.close_menus(); cx.notify(); let d = self.page_now(&id, cx); crate::export::pdf(d, window, cx) }
+            Act::Print(id) => { self.close_menus(); let d = self.print_page_now(&id, cx); crate::export::print(d, window, cx) }
+            Act::Pdf(id) => { self.close_menus(); cx.notify(); let d = self.print_page_now(&id, cx); crate::export::pdf(d, window, cx) }
             Act::ExportMd(id) => self.open_export_md(&id, window, cx),
             Act::BoardFiles(scene) => self.board_files(scene, window, cx),
             Act::IndentAll => {
