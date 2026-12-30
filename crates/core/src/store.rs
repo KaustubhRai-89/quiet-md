@@ -4621,6 +4621,32 @@ impl Store {
         }
     }
 
+    // A sync can replace a trash entry between listing and confirmation. A
+    // document path never authorizes recursive removal, even before its record arrives.
+    fn check_trash_kind(path: &Path, folder: bool) -> std::io::Result<()> {
+        match path.fs_symlink_metadata() {
+            Ok(m) if m.is_dir() == folder => Ok(()),
+            Ok(_) => Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
+                format!("回收站中的文件或文件夹类型已改变：{}", path.display()))),
+            // Empty folder shells can be missing, as can files already purged elsewhere.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn check_trash_group(&self, group: &[String]) -> Result<()> {
+        for id in group {
+            anyhow::ensure!(safe_entry_id(id), BAD_ID);
+            Self::check_trash_kind(&self.trash_path(id), self.trash[id].meta.folder.is_some())?;
+        }
+        Ok(())
+    }
+
+    fn remove_trash_item(path: &Path, folder: bool) -> std::io::Result<()> {
+        Self::check_trash_kind(path, folder)?;
+        if folder { crate::vfs::remove_dir_all(path) } else { crate::vfs::remove_file(path) }
+    }
+
     fn save_trash(&self) -> Result<()> { self.write_trash(&self.trash) }
 
     /// Keep `trash` as the 回收站: `trash/index.json`, or in FORMAT 6 this
@@ -4680,7 +4706,14 @@ impl Store {
                 };
                 let p = e.path();
                 if p.fs_is_dir() {
-                    if let Some(id) = p.file_name().and_then(|s| s.to_str()) { on_disk.insert(id.to_string()); }
+                    if let Some(id) = p.file_name().and_then(|s| s.to_str()) {
+                        on_disk.insert(id.to_string());
+                        // Keep the old record on pre-v6 libraries too, so a mismatched
+                        // directory cannot be mistaken for a missing document.
+                        if !self.v6 && let Some((stem, _)) = id.rsplit_once('.') && self.trash.contains_key(stem) && self.trash_path(stem) == p {
+                            on_disk.insert(stem.to_string());
+                        }
+                    }
                     continue;
                 }
                 // (the 回收站's own list, before FORMAT 6, is no page)
@@ -4713,14 +4746,34 @@ impl Store {
             dirty |= self.trash.len() != before;
         }
         let cutoff = now().saturating_sub(self.settings().trash_days() * 86_400);
-        let expired: Vec<String> = self.trash.iter().filter(|(_, t)| t.deleted <= cutoff).map(|(k, _)| k.clone()).collect();
-        for id in expired.into_iter().filter(|_| _lock.is_some()) {
-            let p = self.trash_path(&id);
-            let r = if p.fs_is_dir() { crate::vfs::remove_dir_all(&p) } else { crate::vfs::remove_file(&p) };
-            match r {
-                Ok(()) => { self.trash.remove(&id); self.purging.borrow_mut().insert(id.clone()); dirty = true; crate::versions::purge(&self.history_base(), &id); }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => { self.trash.remove(&id); self.purging.borrow_mut().insert(id.clone()); dirty = true; crate::versions::purge(&self.history_base(), &id); }
-                Err(e) => self.warnings.push(format!("无法清理过期回收站文档 {id}：{e}")),
+        // Preflight a deletion as one group, just like manual purge. Otherwise
+        // a replaced child can survive expiry while its parent and siblings vanish.
+        if _lock.is_some() {
+            let mut groups = HashMap::<String, Vec<String>>::new();
+            let mut recent = HashSet::new();
+            for (id, item) in &self.trash {
+                let root = item.root.as_ref().unwrap_or(id);
+                if item.deleted <= cutoff { groups.entry(root.clone()).or_default().push(id.clone()); }
+                else { recent.insert(root); }
+            }
+            groups.retain(|root, _| !recent.contains(root));
+            for (root, group) in groups {
+                if let Err(e) = self.check_trash_group(&group) {
+                    self.warnings.push(format!("无法清理过期回收站文档 {root}：{e}"));
+                    continue;
+                }
+                for id in group {
+                    let p = self.trash_path(&id);
+                    if let Err(e) = Self::remove_trash_item(&p, self.trash[&id].meta.folder.is_some())
+                        && e.kind() != std::io::ErrorKind::NotFound {
+                        self.warnings.push(format!("无法清理过期回收站文档 {id}：{e}"));
+                        break;
+                    }
+                    self.trash.remove(&id);
+                    self.purging.borrow_mut().insert(id.clone());
+                    dirty = true;
+                    crate::versions::purge(&self.history_base(), &id);
+                }
             }
         }
         if dirty && _lock.is_some() && let Err(e) = self.save_trash() {
@@ -4753,6 +4806,7 @@ impl Store {
         let _lock = self.begin_write()?;
         anyhow::ensure!(self.trash.contains_key(id), "回收站中没有这篇文档");
         let mut group = self.trash_group(id);
+        self.check_trash_group(&group)?;
         // Folders before what is in them.
         let depth = |k: &String| { let mut n = 0; let mut p = self.trash.get(k).and_then(|t| t.meta.parent.clone()); while let Some(q) = p.filter(|_| n < 64) { n += 1; p = self.trash.get(&q).and_then(|t| t.meta.parent.clone()); } n };
         group.sort_by_key(|k| (depth(k), k.clone()));
@@ -4776,6 +4830,7 @@ impl Store {
         let t = self.trash.get(id).cloned().ok_or_else(|| anyhow::anyhow!("恢复内容已不在回收站"))?;
         anyhow::ensure!(safe_entry_id(id), BAD_ID);
         let src = self.trash_path(id);
+        Self::check_trash_kind(&src, t.meta.folder.is_some())?;
         let root = self.top_dir.fs_canonicalize()?;
         // A link is refused unless it is the one a document that was a link left here.
         let ours = t.link.is_some() && links::target(&src) == t.link && crate::vfs::read_link(&src).is_ok_and(|l| l.fs_is_absolute());
@@ -4874,23 +4929,26 @@ impl Store {
             // FORMAT 6: a file whose record has not arrived yet goes for good all the same.
             if !self.trash.contains_key(id) {
                 for p in self.unrecorded_trash(id) {
-                    let removed = if p.fs_symlink_metadata().is_ok_and(|m| m.is_dir()) { crate::vfs::remove_dir_all(&p) } else { crate::vfs::remove_file(&p) };
+                    let folder = p.extension().is_none_or(|ext| ext == "assets");
+                    let removed = Self::remove_trash_item(&p, folder);
                     if let Err(e) = removed && e.kind() != std::io::ErrorKind::NotFound { r = Err(e.into()); break 'pages; }
                 }
                 crate::versions::purge(&self.history_base(), id);
                 continue;
             }
-            for k in self.trash_group(id) {
-                // its own pictures (store/doc_assets.rs): gone with it
-                let own = self.trashed_own_dir(&k);
-                if own.fs_is_dir() && let Err(e) = crate::vfs::remove_dir_all(&own) { self.warnings.push(format!("未能删除文档的图片文件夹：{e}")); }
+            let group = self.trash_group(id);
+            if let Err(e) = self.check_trash_group(&group) { r = Err(e); break; }
+            for k in group {
                 let p = self.trash_path(&k);
-                let removed = if p.fs_is_dir() { crate::vfs::remove_dir_all(&p) } else { crate::vfs::remove_file(&p) };
+                let removed = Self::remove_trash_item(&p, self.trash[&k].meta.folder.is_some());
                 match removed {
                     Ok(()) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(e) => { r = Err(e.into()); break 'pages; }
                 }
+                // its own pictures (store/doc_assets.rs): gone with it
+                let own = self.trashed_own_dir(&k);
+                if own.fs_is_dir() && let Err(e) = crate::vfs::remove_dir_all(&own) { self.warnings.push(format!("未能删除文档的图片文件夹：{e}")); }
                 self.trash.remove(&k);
                 self.purging.borrow_mut().insert(k.clone());
                 crate::versions::purge(&self.history_base(), &k);
@@ -9440,6 +9498,88 @@ mod tests {
         assert_eq!(list.len(), 2);
         assert_eq!(list.iter().find(|e| e.id == b).unwrap().meta.parent.as_deref(), Some(a.as_str()));
         assert!(s.list_trash().is_empty());
+    }
+
+    #[test]
+    fn trash_document_replaced_by_directory_survives_expiry_and_purge() {
+        let lib = Lib::new("trash-doc-kind");
+        let mut s = lib.open();
+        let id = s.create_from(&doc("note")).unwrap();
+        s.delete(&id, None).unwrap();
+        let path = s.trash_path(&id);
+        crate::vfs::rename(&path, lib.0.join(".original")).unwrap();
+        crate::vfs::create_dir(&path).unwrap();
+        let hidden = path.join(".unlisted");
+        crate::vfs::write(&hidden, b"keep").unwrap();
+        s.trash.get_mut(&id).unwrap().deleted -= 31 * 86_400;
+        s.save_trash().unwrap();
+        s.list_trash();
+        assert!(s.trash.contains_key(&id));
+        assert!(s.purge(&id).is_err());
+        assert!(s.restore(&id).is_err());
+        assert_eq!(crate::vfs::read(&hidden).unwrap(), b"keep");
+        assert!(s.trash.contains_key(&id));
+        let early = uuid::Uuid::new_v4().to_string();
+        let other = s.trash_dir().join(format!("{early}.md"));
+        crate::vfs::rename(&path, &other).unwrap();
+        assert!(s.purge(&early).is_err());
+        assert_eq!(crate::vfs::read(other.join(".unlisted")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn trash_folder_replaced_by_file_keeps_the_whole_group() {
+        let lib = Lib::new("trash-folder-kind");
+        let mut s = lib.open();
+        let f = s.create_folder("outer", None).unwrap();
+        let g = s.create_folder("inner", Some(&f)).unwrap();
+        let page = s.create_from_in(&doc("page"), Some(&g)).unwrap();
+        s.delete(&f, None).unwrap();
+        let inner = s.trash_path(&g);
+        let saved = lib.0.join(".original");
+        crate::vfs::rename(&inner, &saved).unwrap();
+        crate::vfs::write(&inner, b"keep").unwrap();
+        assert!(s.restore(&f).is_err());
+        assert!(s.purge(&f).is_err());
+        assert!(s.trash_path(&f).fs_is_dir() && s.trash_path(&page).fs_is_file());
+        assert!([&f, &g, &page].into_iter().all(|id| s.trash.contains_key(id)));
+        assert_eq!(crate::vfs::read(&inner).unwrap(), b"keep");
+        crate::vfs::rename(&inner, lib.0.join(".other")).unwrap();
+        crate::vfs::rename(&saved, &inner).unwrap();
+        crate::vfs::create_dir(lib.0.join("outer")).unwrap();
+        crate::vfs::write(lib.0.join("outer/.private"), b"private").unwrap();
+        s.restore(&f).unwrap();
+        assert_ne!(s.path(&f), lib.0.join("outer"));
+        assert!(s.path(&page).starts_with(s.path(&f)) && s.path(&page).fs_is_file());
+        assert_eq!(crate::vfs::read(lib.0.join("outer/.private")).unwrap(), b"private");
+    }
+
+    #[test]
+    fn trash_expiry_keeps_a_mismatched_group_but_cleans_unrelated_pages() {
+        let lib = Lib::new("trash-expiry-group");
+        let mut s = lib.open();
+        let root = s.create_folder("group", None).unwrap();
+        let a = s.create_from_in(&doc("first"), Some(&root)).unwrap();
+        let b = s.create_from_in(&doc("second"), Some(&root)).unwrap();
+        let other = s.create_from(&doc("unrelated")).unwrap();
+        s.delete(&root, None).unwrap();
+        s.delete(&other, None).unwrap();
+        for item in s.trash.values_mut() { item.deleted -= 31 * 86_400; }
+        s.save_trash().unwrap();
+        let path = s.trash_path(&a);
+        let saved = lib.0.join(".saved");
+        crate::vfs::rename(&path, &saved).unwrap();
+        crate::vfs::create_dir(&path).unwrap();
+        crate::vfs::write(path.join("keep"), b"original").unwrap();
+        let old = s.trash_path(&other);
+        s.list_trash();
+        assert!(!old.fs_exists() && !s.trash.contains_key(&other));
+        assert!([&root, &a, &b].into_iter().all(|k| s.trash.contains_key(k)));
+        assert_eq!(crate::vfs::read(path.join("keep")).unwrap(), b"original");
+        assert!(s.trash_path(&b).fs_is_file());
+        crate::vfs::rename(&path, lib.0.join(".replacement")).unwrap();
+        crate::vfs::rename(&saved, &path).unwrap();
+        s.list_trash();
+        assert!(s.trash.is_empty());
     }
 
     /// 自动删除 after the chosen days, never past `TRASH_DAYS`.
