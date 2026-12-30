@@ -361,6 +361,7 @@ pub struct Editor {
     pub(super) tocs: (Option<u64>, Vec<BlockId>),
     /// The `core.generation` `cat_entries` was built from.
     pub(super) cat_generation: Option<u64>,
+    pub(super) cat_numbered: bool,
     /// The outline's measured width, and the UI font it was measured for (None: its labels changed).
     pub(super) cat_width: (Option<&'static str>, f32),
     /// Each outline label's semibold width as last measured, by label and size, for the UI font in
@@ -819,6 +820,7 @@ impl Editor {
             cat_stale: false,
             tocs: Default::default(),
             cat_generation: None,
+            cat_numbered: false,
             cat_width: (None, 0.),
             cat_text_w: Default::default(),
             cat_hover: None,

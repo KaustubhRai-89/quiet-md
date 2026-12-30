@@ -5733,11 +5733,15 @@ pub fn ordered_number(siblings: &[Block], index: usize) -> u32 {
 /// depth, "1.2.3" below. Each container (page, callout, grid column, table
 /// cell) counts on its own, and its depths are the heading levels it uses,
 /// in order, so h2 + h4 number 1. / 1.1.
-pub fn heading_orders(blocks: &[Block]) -> HashMap<BlockId, String> {
-    fn gather<'a>(list: &'a [Block], run: &mut Vec<(BlockId, u8)>, containers: &mut Vec<&'a [Block]>) {
+pub fn heading_orders(blocks: &[Block]) -> HashMap<BlockId, String> { heading_orders_shown(blocks, false) }
+
+/// `heading_orders`, or with `all` (the reader's 标题编号) a number for every heading of the page itself,
+/// those in callouts, columns and tables as before. A page's one h1, before any other heading, is its title and takes none.
+pub fn heading_orders_shown(blocks: &[Block], all: bool) -> HashMap<BlockId, String> {
+    fn gather<'a>(list: &'a [Block], all: bool, run: &mut Vec<(BlockId, u8)>, containers: &mut Vec<&'a [Block]>) {
         for b in list {
             match &b.kind {
-                BlockKind::Heading { level, seq_auto: true } => run.push((b.id, *level)),
+                BlockKind::Heading { level, seq_auto } if all || *seq_auto => run.push((b.id, *level)),
                 BlockKind::Callout { .. } | BlockKind::Column { .. } => {
                     containers.push(&b.children);
                     continue;
@@ -5745,14 +5749,16 @@ pub fn heading_orders(blocks: &[Block]) -> HashMap<BlockId, String> {
                 BlockKind::Table(t) => t.rows.iter().flatten().for_each(|c| containers.push(&c.blocks)),
                 _ => {}
             }
-            gather(&b.children, run, containers);
+            gather(&b.children, all, run, containers);
         }
     }
     let mut out = HashMap::default();
+    let mut all = all;
     let mut containers = vec![blocks];
     while let Some(list) = containers.pop() {
         let mut run = vec![];
-        gather(list, &mut run, &mut containers);
+        gather(list, all, &mut run, &mut containers);
+        if std::mem::take(&mut all) && run.len() > 1 && run[0].1 == 1 && run.iter().filter(|r| r.1 == 1).count() == 1 { run.remove(0); }
         let mut levels: Vec<u8> = run.iter().map(|r| r.1).collect();
         levels.sort_unstable();
         levels.dedup();
@@ -7829,6 +7835,16 @@ mod tests {
         let o = heading_orders(&c.doc.blocks);
         let n = |i| o.get(&id(&c, i)).map(String::as_str);
         assert_eq!([n(1), n(2), n(3), n(4), n(5), n(6), n(7)], [Some("1."), Some("1.1"), Some("1.2"), Some("2."), None, Some("1."), Some("2.1")]);
+    }
+
+    /// 标题编号 on: every heading of the page, a lone leading h1 aside, and the ones numbered in the document as they were without it.
+    #[test]
+    fn heading_numbers_shown_for_all() {
+        let shown = |xml: &str| { let c = doc(xml); let o = heading_orders_shown(&c.doc.blocks, true); let mut v = vec![]; c.doc.for_each_block(|b| if matches!(b.kind, BlockKind::Heading { .. }) { v.push(o.get(&b.id).cloned().unwrap_or_default()) }); v };
+        assert_eq!(shown("<title>T</title><h1>a</h1><h2>b</h2><h3>c</h3><h3>d</h3><h2>e</h2>"), ["", "1.", "1.1", "1.2", "2."]);
+        assert_eq!(shown("<title>T</title><h1>a</h1><h2>b</h2><h1>c</h1><h2>d</h2>"), ["1.", "1.1", "2.", "2.1"]);
+        assert_eq!(shown("<title>T</title><h2>a</h2><callout><h3>b</h3></callout><h2>c</h2>"), ["1.", "", "2."]);
+        assert_eq!(shown("<title>T</title><h1>only</h1>"), ["1."]);
     }
 
     #[test]

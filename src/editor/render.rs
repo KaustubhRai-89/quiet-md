@@ -1575,8 +1575,8 @@ impl Editor {
             keys = std::mem::take(&mut self.items_base.1);
         } else {
             // the headings' numbers stay while no heading changed, came or went
-            let headings = forced || self.items_base.0.and_then(|(g, _)| self.core.changes_since(g)).is_none_or(|c| c.headings);
-            if headings { self.heading_orders = core::heading_orders(&self.core.doc.blocks) }
+            let headings = forced || self.items_base.0.filter(|(_, s)| *s == seed).and_then(|(g, _)| self.core.changes_since(g)).is_none_or(|c| c.headings);
+            if headings { self.heading_orders = super::catalogue::heading_orders(&self.core.doc.blocks) }
             rows(&self.core.doc.blocks, &self.heading_orders, &mut vec![], 0., seed, &mut items, &mut keys);
             items.push(Item::Below);
             keys.push(links);
