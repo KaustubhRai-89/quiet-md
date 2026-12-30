@@ -503,12 +503,12 @@ impl Writer<'_> {
                 format!("<img src=\"{}\"{alt}{width}{side}>", attr(&self.keep(src, true)))
             }
             BlockKind::Image { src, caption, .. } if self.opts.in_place => {
-                format!("![{}]({})", escape(caption.as_deref().unwrap_or_default()), link_target(&self.keep(src, true)))
+                format!("![{}]({})", image_alt(caption.as_deref().unwrap_or_default()), link_target(&self.keep(src, true)))
             }
             BlockKind::Image { src, caption, .. } => match self.opts.assets {
                 Some(dir) => {
                     let alt = caption.clone().unwrap_or_default();
-                    format!("![{}]({})", escape(&alt), link_target(&self.image(src, dir)))
+                    format!("![{}]({})", image_alt(&alt), link_target(&self.image(src, dir)))
                 }
                 None => String::new(),
             },
@@ -1012,7 +1012,7 @@ fn callout_title(b: &Block) -> bool {
 /// `text` sizes a picture Obsidian's way somewhere (`![alt|300](…)`).
 fn pipe_widths(text: &str) -> bool {
     static PIPE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"!\[[^\]\n]*\|\d+(?:x\d+)?\]\(").unwrap());
-    PIPE.is_match(text)
+    PIPE.find_iter(text).any(|m| m.as_str().rfind('|').is_some_and(|i| !crate::paste::escaped(m.as_str().as_bytes(), i)))
 }
 
 /// A relative source `src` read from `dir`: percent-decoded, its query off when only that names
@@ -2276,6 +2276,15 @@ impl Drop for BareHtml { fn drop(&mut self) { BARE_HTML.with(|b| b.set(self.0)) 
 fn html_mark(tag: &str) -> bool {
     let name: String = tag.trim_start_matches(['<', '/']).chars().take_while(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase();
     name == "u" || name == "br"
+}
+
+// Keep a literal caption suffix like |2026 from becoming a size on reopen.
+fn image_alt(label: &str) -> String {
+    let mut alt = escape(label);
+    if let Some(pipe) = alt.rfind('|') && crate::paste::alt_width(&alt).0.len() < alt.len() {
+        alt.insert(pipe, '\\');
+    }
+    alt
 }
 
 fn escape(s: &str) -> String {
@@ -3710,6 +3719,53 @@ mod tests {
         let md = write_file(&doc, "", None);
         assert_eq!(write_file(&parse_file(&md, "", None), "", None), md);
         assert!(!md.contains('$'), "{md}");
+    }
+
+    #[test]
+    fn escaped_image_widths_are_caption_text() {
+        let check = |b: &Block, want: &str, size| {
+            let BlockKind::Image { caption, width, .. } = &b.kind else { panic!("not an image: {:?}", b.kind) };
+            assert_eq!(caption.as_deref(), Some(want));
+            assert_eq!(*width, size);
+        };
+        for (raw, want, width) in [
+            (r"路线\|300", "路线|300", None),
+            (r"尺寸\|300x200", "尺寸|300x200", None),
+            (r"版本\|0", "版本|0", None),
+            (r"分组\\\|42", r"分组\|42", None),
+            (r"路径\\|300", "路径\\", Some(300.)),
+            (r"图\|42|300", "图|42", Some(300.)),
+            ("图|300x200", "图", Some(300.)),
+        ] {
+            for md in [format!("![{raw}](lake.png)\n"), format!("![{raw}][p]\n\n[p]: lake.png\n")] {
+                let doc = parse_file(&md, "", None);
+                check(&doc.blocks[0], want, width);
+                let saved = write_file(&doc, "", None);
+                check(&parse_file(&saved, "", None).blocks[0], want, width);
+            }
+        }
+        assert!(!pipe_widths(r"![版本\|2026](pic.png)"));
+        assert!(pipe_widths(r"![路径\\|300](pic.png)"));
+    }
+
+    #[test]
+    fn a_literal_numeric_image_caption_is_still_a_caption_on_reopen() {
+        let mut doc = parse_file("![old](lake.png)\n", "", None);
+        let BlockKind::Image { caption, .. } = &mut doc.blocks[0].kind else { panic!() };
+        *caption = Some("年度 |2026".into());
+        let out = write_file(&doc, "", None);
+        assert_eq!(out, "![年度 \\|2026](lake.png)\n");
+        assert_eq!(parse_file(&out, "", None).blocks[0].kind, doc.blocks[0].kind);
+        let src = "| 图 | 备注 |\n| --- | --- |\n| ![旧](lake.png) | 正文 |\n";
+        let out = preserved(src, |doc| {
+            let BlockKind::Table(t) = &mut doc.blocks[0].kind else { panic!() };
+            let BlockKind::Image { caption, .. } = &mut t.rows[1][0].blocks[0].kind else { panic!() };
+            *caption = Some("年度 |2026".into());
+        });
+        let back = parse_file(&out, "", None);
+        let BlockKind::Table(t) = &back.blocks[0].kind else { panic!() };
+        assert!(matches!(&t.rows[1][0].blocks[0].kind, BlockKind::Image { caption: Some(s), width: None, .. } if s == "年度 |2026"), "{out}");
+        assert_eq!(t.rows[1][1].blocks[0].text.text, "正文");
     }
 
     /// Found by the format fuzzer: a picture's caption with `](` in it, escaped, ended its alt there.
