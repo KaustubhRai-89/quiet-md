@@ -96,6 +96,16 @@ enum Remote {
     Failed,
 }
 
+// Once a download has failed, its retry button is live again. A queued
+// or running download already owns the next attempt.
+fn retry_allowed(state: Option<Remote>, since: Option<Duration>) -> bool {
+    match state {
+        Some(Remote::Failed) => true,
+        Some(Remote::Queued | Remote::Pending) => false,
+        None => since.is_none_or(|age| age >= Duration::from_secs(5)),
+    }
+}
+
 // A retry may be replacing a damaged file. Don't hand the same bytes
 // back to the decoder while its replacement is queued or in flight.
 fn remote_source(state: Option<Remote>, path: PathBuf, cached: impl FnOnce(&Path) -> bool, allowed: impl FnOnce() -> bool) -> Src {
@@ -845,12 +855,10 @@ impl Editor {
     }
 
     fn retry_image(&mut self, src: &str, cx: &mut Context<Self>) {
-        if self.img.retried.get(src).is_some_and(|t| t.elapsed() < Duration::from_secs(5)) {
-            return;
-        }
+        let state = self.img.remote.borrow().get(src).copied();
+        if !retry_allowed(state, self.img.retried.get(src).map(|t| t.elapsed())) { return }
         self.img.retried.insert(src.to_string(), Instant::now());
         let p = if src.starts_with("http://") || src.starts_with("https://") {
-            if self.img.remote.borrow().get(src) == Some(&Remote::Pending) { return }
             self.img.remote.borrow_mut().insert(src.to_string(), Remote::Queued);
             Some(self.img.remote_path(src))
         } else { image_path(src) };
@@ -2392,8 +2400,9 @@ impl Editor {
 
     /// Where this page's new pictures and attachments go: beside it or in the top-level folder's
     /// `.assets/` (设置 › 文档库 › 图片存放位置; `Store::assets_dir_for`), asked as they come in.
+    /// The writer creates it only after validating a picture or attachment (#991).
     pub(crate) fn files_dir(&self, cx: &App) -> PathBuf {
-        cx.try_global::<crate::shared_store::SharedStore>().map_or_else(Store::assets_dir, |s| s.assets_dir_for(&self.doc_id))
+        cx.try_global::<crate::shared_store::SharedStore>().map_or_else(Store::assets_dir, |s| s.assets_path_for(&self.doc_id))
     }
 
     /// Pictures and attachments pasted from another page (`blocks`) that are in that page's own
@@ -2850,6 +2859,20 @@ mod tests {
         let next = next_downloads(&jobs);
         assert_eq!(next.len(), 2);
         assert!(next.iter().all(|u| !first.contains(u)));
+    }
+
+    #[test]
+    fn remote_retry_after_fast_failure_does_not_wait_for_the_local_cooldown() {
+        use super::{Duration, Remote, retry_allowed};
+        let recent = Some(Duration::from_millis(300));
+        assert!(retry_allowed(Some(Remote::Failed), recent));
+        for state in [Remote::Queued, Remote::Pending] {
+            assert!(!retry_allowed(Some(state), recent));
+            assert!(!retry_allowed(Some(state), None));
+        }
+        assert!(!retry_allowed(None, recent));
+        assert!(retry_allowed(None, Some(Duration::from_secs(5))));
+        assert!(retry_allowed(None, None));
     }
 
     #[test]
