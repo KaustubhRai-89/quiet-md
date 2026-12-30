@@ -584,7 +584,15 @@ impl Writer<'_> {
 
     fn file_link(&mut self, file: &FileBlock) -> Option<String> {
         if self.opts.in_place {
-            return (!file.src.is_empty()).then(|| link_target(&self.keep(&file.src, false)));
+            if file.src.is_empty() { return None }
+            let mut path = self.keep(&file.src, false);
+            // Clipboard / CLI read: two equally named cards can point at "a b"
+            // and "a%20b". Keep their links distinct when matching a replacement.
+            if self.opts.absolute && file.src_kind == "path" && Path::new(&path).fs_is_absolute() {
+                path = path.replace('%', "%25").replace('#', "%23");
+                if !cfg!(windows) { path = path.replace('?', "%3F"); }
+            }
+            return Some(link_target(&path));
         }
         let dir = self.opts.assets.filter(|_| file.src_kind == "path")?;
         let link = self.image(&file.src, dir);
@@ -695,7 +703,7 @@ impl Writer<'_> {
         }
         let Some(path) = crate::library_paths::export_path_in(self.opts.library_dir.unwrap_or(&crate::library_paths::active_or_none()), src) else { self.missing += 1; return String::new() };
         if let Some((_, rel)) = self.files.iter().find(|(p, _)| *p == path) {
-            return rel.clone();
+            return exported_asset_path(rel);
         }
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("image").to_string();
         let ext = path.extension().and_then(|s| s.to_str()).map(|e| format!(".{e}")).unwrap_or_default();
@@ -706,7 +714,7 @@ impl Writer<'_> {
             rel = format!("{dir}/{stem} ({n}){ext}");
         }
         self.files.push((path, rel.clone()));
-        rel
+        exported_asset_path(&rel)
     }
 
     /// Whether an export's file `rel` is spoken for: by another of this export's, or in `out_dir` by a
@@ -1046,6 +1054,12 @@ fn from_dir(dir: &Path, src: &str) -> PathBuf {
         let path = crate::paths::lexical(&dir.join(&s));
         if s.contains('\\') && !path.fs_exists() { crate::paths::resolve(&s, dir) } else { path }
     })
+}
+
+// Encode only the link. Keep the copy's actual name even when other cells
+// reuse it. The caller handles spaces and parentheses.
+fn exported_asset_path(path: &str) -> String {
+    path.replace('%', "%25").replace('#', "%23").replace('?', "%3F").replace('<', "%3C").replace('>', "%3E").replace(':', "%3A")
 }
 
 fn link_target(s: &str) -> String {
@@ -3321,6 +3335,32 @@ mod tests {
         let out = export(&doc, &Options { assets: Some("out.assets"), library_dir: Some(&root), ..Default::default() });
         assert_eq!((out.files.len(), out.missing), (2, 0));
         assert!(out.text.contains("](out.assets/map.png)<br>[Spec](out.assets/spec.pdf)"), "{}", out.text);
+    }
+
+    #[test]
+    fn shared_table_export_encodes_local_urls_once_and_keeps_original_names() {
+        let root = crate::vfs::TestDir::new("shared-table-export");
+        crate::vfs::create_dir_all(root.join("共享/files")).unwrap();
+        crate::vfs::create_dir_all(root.join("out")).unwrap();
+        let source = "共享/files/a#1%20 (2).pdf";
+        crate::vfs::write(root.join(source), b"original").unwrap();
+        let pic = "共享/files/map%2F1.png";
+        crate::vfs::write(root.join(pic), b"map").unwrap();
+        let image = Block::new(BlockKind::Image { src_kind: "path".into(), src: pic.into(), width: None, height: None, caption: None, crop: None, share: None }, RichText::default());
+        let file = || Block::new(BlockKind::File(FileBlock { src_kind: "path".into(), src: source.into(), name: "Spec".into(), view: FileView::Card }), RichText::default());
+        let mut cell = TableCell::empty();
+        cell.blocks = vec![file(), image, file()];
+        let table = Table { col_widths: vec![], header_rows: 0, header_col: false, caption: None, rows: vec![vec![cell]], nowrap: vec![], markdown_widths: Default::default() };
+        let doc = Document { blocks: vec![Block::new(BlockKind::Table(table), RichText::default())], ..Default::default() };
+        let path = root.join("out/test.md");
+        assert_eq!(export_to(&doc, &path, &[], true, &root, None).unwrap(), 0);
+        let md = crate::vfs::read_to_string(path).unwrap();
+        assert_eq!(md.matches("[Spec](assets/a%231%2520%20%282%29.pdf)").count(), 2, "{md}");
+        assert!(md.contains("![](assets/map%252F1.png)"), "{md}");
+        assert_eq!(crate::vfs::read(root.join("out/assets/map%2F1.png")).unwrap(), b"map");
+        for name in [source, "out/assets/a#1%20 (2).pdf"] {
+            assert_eq!(crate::vfs::read(root.join(name)).unwrap(), b"original");
+        }
     }
 
     #[test]

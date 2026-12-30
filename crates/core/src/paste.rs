@@ -2647,6 +2647,12 @@ fn cell_blocks(raw: &str) -> Vec<Block> {
     while let Some(c) = raw[i..].chars().next() {
         let rest = &raw[i..];
         if c == '\\' && rest[1..].chars().next().is_some_and(|n| n.is_ascii_punctuation()) { i += 2; continue; }
+        // Link destinations can contain literal <br> or backticks. Treat the link as
+        // one token, as md_inline does, before looking for the next cell line (#967).
+        if c == '[' && let Some((_, _, used)) = link_at(rest) {
+            i += used;
+            continue;
+        }
         if c == '`' {
             let n = rest.bytes().take_while(|&b| b == b'`').count();
             i += find_run(&rest[n..], &rest[..n], b'`').map_or(n, |end| 2 * n + end);
@@ -4018,6 +4024,21 @@ mod tests {
 
         let escaped = super::md_inline("\\＊不是");
         assert_eq!(escaped.text, "\\＊不是", "{escaped:?}");
+    }
+
+    #[test]
+    fn cell_attachments_keep_markup_inside_links() {
+        let raw = "![map](./a<br>b.png)<br>[one](./x`1.pdf)<br>[two](./y`2.pdf)<br>[doc](./hello<br>world.pdf)<br>[x] done";
+        let blocks = super::cell_blocks(raw);
+        assert_eq!(blocks.len(), 5, "{blocks:?}");
+        assert!(matches!(&blocks[0].kind, crate::model::BlockKind::Image { src, .. } if src == "./a<br>b.png"));
+        for (block, href) in blocks[1..4].iter().zip(["./x`1.pdf", "./y`2.pdf", "./hello<br>world.pdf"]) {
+            assert_eq!(block.text.runs[0].marks.link.as_deref(), Some(href));
+        }
+        assert!(matches!(blocks[4].kind, crate::model::BlockKind::Todo { done: true }));
+        let other = super::cell_blocks("[x] item<br>[invalid](two words<br>next");
+        assert_eq!(other.len(), 3);
+        assert_eq!(other[2].text.text, "next");
     }
 
     #[test]
