@@ -489,6 +489,7 @@ impl Writer<'_> {
             // In a file that writes Obsidian's `![alt|300](…)`, that.
             // In an Obsidian vault, a picture without a caption is linked the way the vault links.
             // A picture set to one side: an `<img align>` line, below, whatever else the file writes (#763).
+            // Vault links and |width carry pixels only. A page share takes precedence over its fallback width.
             BlockKind::Image { src, caption, width, share: None, .. } if self.opts.in_place && b.align == Align::Center && self.opts.base.is_none() && caption.as_deref().is_none_or(str::is_empty)
                 && let (Some(a), Some(dir)) = (self.opts.attach, self.opts.dir)
                 // Only standalone paragraphs are resolved by wiki_walk. Inside a list
@@ -500,7 +501,7 @@ impl Writer<'_> {
                 a.picture(&rel, dir, *width)
             }
             BlockKind::Image { src, caption, width: Some(w), share: None, .. } if self.opts.in_place && b.align == Align::Center && self.opts.original.is_some_and(pipe_widths) => {
-                format!("![{}|{}]({})", escape(caption.as_deref().unwrap_or_default()), w.round(), link_target(&self.keep(src, true)))
+                format!("![{}|{}]({})", escape(caption.as_deref().unwrap_or_default()), w.round(), link_target(&self.image_url(src)))
             }
             BlockKind::Image { src, caption, width, share, .. } if self.opts.in_place && (width.is_some() || share.is_some() || matches!(b.align, Align::Left | Align::Right)) => {
                 let attr = |s: &str| s.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
@@ -509,10 +510,10 @@ impl Writer<'_> {
                 // set to a share of the page (50%): so, as GitHub reads it too
                 let width = match (share, width) { (Some(r), _) => format!(" width=\"{}%\"", (r * 100.).round()), (None, Some(w)) => format!(" width=\"{}\"", w.round()), (None, None) => String::new() };
                 let side = match b.align { Align::Left => " align=\"left\"", Align::Right => " align=\"right\"", _ => "" };
-                format!("<img src=\"{}\"{alt}{width}{side}>", attr(&self.keep(src, true)))
+                format!("<img src=\"{}\"{alt}{width}{side}>", attr(&self.image_url(src)))
             }
             BlockKind::Image { src, caption, .. } if self.opts.in_place => {
-                format!("![{}]({})", image_alt(caption.as_deref().unwrap_or_default()), link_target(&self.keep(src, true)))
+                format!("![{}]({})", image_alt(caption.as_deref().unwrap_or_default()), link_target(&self.image_url(src)))
             }
             BlockKind::Image { src, caption, .. } => match self.opts.assets {
                 Some(dir) => {
@@ -588,6 +589,18 @@ impl Writer<'_> {
         let dir = self.opts.assets.filter(|_| file.src_kind == "path")?;
         let link = self.image(&file.src, dir);
         (!link.is_empty()).then(|| link.replace(' ', "%20").replace(')', "%29").replace('(', "%28"))
+    }
+
+    // HTML src and Markdown destinations decode escapes. A literal %20 in
+    // a local name must not open a different picture after resizing (#846).
+    fn image_url(&mut self, src: &str) -> String {
+        let path = self.keep(src, true);
+        if self.opts.dir.is_none() && self.opts.base.is_none() { return path }
+        if !path.contains(['%', '#', '?']) || path.contains("://") || path.starts_with("data:") { return path }
+        // Unresolved relative links may still carry their original URL escapes.
+        if !Path::new(src).fs_is_absolute() && !src.starts_with("file://")
+            && !self.opts.library_dir.is_some_and(|root| root.join(src).fs_is_file()) { return path }
+        path.replace('%', "%25").replace('#', "%23").replace('?', "%3F")
     }
 
     /// A source as the file being written should say it: relative to the
@@ -3511,6 +3524,43 @@ mod tests {
         let out = write_file_with(&d, "", &Options { original: Some(plain), dir: Some(&root), library_dir: Some(&root), ..Default::default() }).text;
         assert_eq!(out, "<img src=\"matplotlib讲义/images/fig1_charts.png\" alt=\"b\" width=\"480\">\n");
         let _ = crate::vfs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resized_images_keep_literal_percent_paths_and_signed_urls() {
+        let dir = Path::new(if cfg!(windows) { "C:/notes" } else { "/notes" });
+        for original in ["![](a%2520b.png)\n", "![a|300](a%2520b.png)\n",
+            "<img src=\"a%2520b.png\" width=\"75%\">\n",
+            "![](https://cdn/a%20b.png?key=foo%23bar)\n"] {
+            let opts = Options { original: Some(original), dir: Some(dir), library_dir: Some(dir), ..Default::default() };
+            let mut doc = parse_file(original, "t", Some(dir));
+            let BlockKind::Image { src, share, .. } = &mut doc.blocks[0].kind else { panic!("{original}") };
+            let expected = src.clone();
+            if !original.contains("https:") { assert_eq!(Path::new(&expected), dir.join("a%20b.png")); }
+            *share = Some(0.5);
+            let saved = write_file_with(&doc, "", &opts).text;
+            assert!(saved.contains("width=\"50%\""), "{saved}");
+            let back = parse_file(&saved, "t", Some(dir));
+            assert!(matches!(&back.blocks[0].kind, BlockKind::Image { src, share: Some(r), .. } if src == &expected && *r == 0.5), "{saved}");
+        }
+    }
+
+    #[test]
+    fn image_share_survives_vault_and_pipe_saves() {
+        let root = Path::new("/no-such-vault");
+        let vault = Attach::of(root);
+        for (original, attach) in [("![](lake.png)\n", Some(&vault)), ("![lake|300](lake.png)\n", None)] {
+            let opts = Options { original: Some(original), dir: Some(root), library_dir: Some(root), attach, ..Default::default() };
+            let mut d = parse_file(original, "t", None);
+            assert_eq!(write_file_with(&d, "", &opts).text, original);
+            let BlockKind::Image { width, share, .. } = &mut d.blocks[0].kind else { panic!() };
+            *width = Some(300.);
+            *share = Some(0.5);
+            let saved = write_file_with(&d, "", &opts).text;
+            assert!(saved.contains("width=\"50%\""), "{saved}");
+            let back = parse_file(&saved, "t", None);
+            assert!(matches!(&back.blocks[0].kind, BlockKind::Image { share: Some(s), src, .. } if *s == 0.5 && src == "lake.png"));
+        }
     }
 
     /// Obsidian / GitHub callouts in a library file are 高亮块 with their colour and icon,
