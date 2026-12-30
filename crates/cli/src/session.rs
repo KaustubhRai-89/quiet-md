@@ -1130,6 +1130,20 @@ impl Session {
         Ok(json!({ "path": path, "mkdir": true }))
     }
 
+    // A heading alone belongs to the source page. Explicit relative paths
+    // never fall back to another folder or library with a matching title.
+    fn wiki_destination(&self, source: &Entry, name: &str) -> Option<String> {
+        if name.is_empty() { return Some(source.id.clone()) }
+        if name.starts_with("./") || name.starts_with("../") {
+            let dir = source.meta.rel.rsplit_once('/').map_or("", |(dir, _)| dir);
+            let rel = fdl_core::api::util::paths::resolve_href(dir, name)?;
+            let docs = self.docs_list().filter(|e| e.top == source.top);
+            let exact = |e: &&Entry| e.meta.rel == rel || e.meta.rel.rsplit_once('.').is_some_and(|(stem, _)| stem == rel);
+            return match_docs(docs.filter(exact), &rel).ok().flatten().map(|e| e.id.clone())
+        }
+        self.find_linked(name, &source.top).ok()
+    }
+
     fn links(&mut self, a: &Value) -> R<Value> {
         let i = self.doc_arg(a)?;
         let id = self.docs[i].id.clone();
@@ -1141,11 +1155,35 @@ impl Session {
         // `[[…]]` as a Markdown file keeps them: links by name.
         let top = self.docs[i].top.clone();
         for (target, text) in blocks::wiki_links(doc) {
-            let to = self.find_linked(&target, &top).ok().and_then(|id| self.all.iter().find(|e| e.id == id)).map(|e| self.label(e));
+            let dest = match id.as_deref().and_then(|id| self.entry_by_id(id)) {
+                Some(source) => self.wiki_destination(source, &target),
+                None => self.find_linked(&target, &top).ok(),
+            };
+            let to = dest.and_then(|id| self.all.iter().find(|e| e.id == id)).map(|e| self.label(e));
             out.push(json!({ "to": to, "broken": to.is_none(), "text": text }));
         }
         let back: Vec<Value> = match &id {
-            Some(id) => self.docs_list().filter(|e| e.links.iter().any(|l| &l.target == id)).map(|e| json!({ "from": self.label(e), "title": e.title, "text": e.links.iter().filter(|l| &l.target == id).map(|l| line_text(&l.line)).collect::<Vec<_>>() })).collect(),
+            Some(id) => {
+                let target = self.entry_by_id(id);
+                let mut resolved = std::collections::HashMap::new();
+                self.docs_list().filter_map(|e| {
+                    let mut text: Vec<_> = e.links.iter().filter(|l| &l.target == id).map(|l| line_text(&l.line)).collect();
+                    if e.meta.markdown && &e.id != id && let Some(target) = target
+                        && let Some(store) = self.tops.folder(&e.top).and_then(|r| r.store.as_ref()) {
+                        let file = target.meta.rel.rsplit('/').next().unwrap_or_default();
+                        let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
+                        for raw in store.listed_wiki_refs(&e.id) {
+                            let (name, _) = fdl_core::api::convert::markdown::wiki_parts(raw);
+                            let leaf = name.rsplit('/').next().unwrap_or_default();
+                            if leaf != stem && leaf != file && leaf != target.title && name != id { continue }
+                            let dir = if name.starts_with("./") || name.starts_with("../") { e.meta.rel.rsplit_once('/').map(|(d, _)| d) } else { None };
+                            let hit = resolved.entry((&e.top, dir, name)).or_insert_with(|| self.wiki_destination(e, name).as_ref() == Some(id));
+                            if *hit { text.push(format!("[[{raw}]]")); }
+                        }
+                    }
+                    (!text.is_empty()).then(|| json!({ "from": self.label(e), "title": e.title, "text": text }))
+                }).collect()
+            }
             None => vec![],
         };
         Ok(json!({ "path": self.docs[i].path, "out": out, "back": back }))

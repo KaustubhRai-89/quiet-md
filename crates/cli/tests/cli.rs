@@ -1540,3 +1540,59 @@ fn replace_preserves_inline_files_beside_matching_links() {
     assert!(saved.contains(">Plan</a> 再看 <source ") && saved.contains(" and <source "), "{saved}");
     assert_eq!(saved.matches("<source ").count(), 2, "{saved}");
 }
+
+#[test]
+fn markdown_wiki_links_resolve_both_ways_without_guessing() {
+    let lib = library(&[]);
+    for dir in ["team", "other"] { std::fs::create_dir(lib.join(dir)).unwrap(); }
+    let source = "See [[./Plan#Goals|local]], [[../Intro]], [[#Topic]], [[Plan]], [[../../Intro]], [[./Intro]].\n\n# Topic\n";
+    for (file, contents) in [
+        ("team/Plan.md", "# Goals"), ("other/Plan.md", "Other"), ("Intro.md", "Welcome"),
+        ("team/Note.md", source), ("Ref.md", "[[team/Plan]]"), ("Home.md", "[[Intro]]"),
+        ("other/Note.md", "[[./Plan]]"), ("Code.md", "`[[Intro]]`"),
+    ] { std::fs::write(lib.join(file), contents).unwrap(); }
+    let links = |name: &str| json(&lib, &["links", name]);
+    let out = &links("team/Note.md")["out"];
+    assert_eq!(out[0]["to"], "team/Plan.md", "{out}");
+    assert_eq!(out[1]["to"], "Intro.md", "{out}");
+    assert_eq!(out[2]["to"], "team/Note.md", "{out}");
+    for i in 3..6 { assert_eq!(out[i]["broken"], true, "{out}"); }
+    let back = |name: &str| {
+        let mut rows = links(name)["back"].as_array().unwrap().iter().map(|v| v["from"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        rows.sort();
+        rows
+    };
+    assert_eq!(back("team/Plan.md"), ["Ref.md", "team/Note.md"]);
+    assert_eq!(back("other/Plan.md"), ["other/Note.md"]);
+    assert_eq!(back("Intro.md"), ["Home.md", "team/Note.md"]);
+    assert!(back("team/Note.md").is_empty());
+    std::fs::write(lib.join("Home.md"), "Removed").unwrap();
+    assert_eq!(back("Intro.md"), ["team/Note.md"]);
+    assert_eq!(std::fs::read_to_string(lib.join("team/Note.md")).unwrap(), source);
+}
+
+#[test]
+fn markdown_wiki_backlinks_do_not_cross_top_folders_by_accident() {
+    let (dirs, file, _base) = top_folders(&[
+        ("Work", &[("Plan", "Office")]),
+        ("Personal", &[("Plan", "Home"), ("Garden", "Beds")]),
+        ("Attic", &[("Plan", "Archive")]),
+    ]);
+    let work = "[[Plan]] and [[Personal/Plan|at home]] and [[Garden]] and [[./Garden]]";
+    std::fs::write(dirs[0].join("List.md"), work).unwrap();
+    std::fs::write(dirs[1].join("List.md"), "[[Plan#Notes]]").unwrap();
+    let links = |doc: &str| folders_json(&file, &["links", doc]);
+    let out = links("Work/List.md");
+    assert_eq!(out["out"][0]["to"], "Work/Plan.xml", "{out}");
+    assert_eq!(out["out"][1]["to"], "Personal/Plan.xml", "{out}");
+    assert_eq!(out["out"][2]["to"], "Personal/Garden.xml", "{out}");
+    assert_eq!(out["out"][3]["broken"], true, "{out}");
+    let back = links("Personal/Plan");
+    let mut sources = back["back"].as_array().unwrap().iter().map(|b| b["from"].as_str().unwrap()).collect::<Vec<_>>();
+    sources.sort();
+    assert_eq!(sources, ["Personal/List.md", "Work/List.md"]);
+    assert_eq!(links("Work/Plan")["back"][0]["from"], "Work/List.md");
+    assert_eq!(links("Personal/Garden")["back"][0]["text"], serde_json::json!(["[[Garden]]"]));
+    assert!(links("Attic/Plan")["back"].as_array().unwrap().is_empty());
+    assert_eq!(std::fs::read_to_string(dirs[0].join("List.md")).unwrap(), work);
+}

@@ -2401,6 +2401,12 @@ impl Store {
         self.index.get(id).or_else(|| self.trash.get(id).map(|t| &t.meta)).filter(|m| !m.local() && m.folder.is_none() && !m.rel.is_empty()).map(|m| m.rel.clone())
     }
 
+    /// Wiki references in the last listing, including aliases and headings.
+    /// The CLI can find incoming links without opening every Markdown page again.
+    pub fn listed_wiki_refs(&self, id: &str) -> impl Iterator<Item = &str> {
+        self.parsed.get(id).into_iter().flat_map(|(_, _, p)| &p.files).filter_map(|s| s.strip_prefix("quiet-wiki:"))
+    }
+
     /// What `relocate` looks at to tell whether `id`'s file needs rewriting: its links to
     /// files, and its pictures and attachments in the library as links from its folder. A
     /// Markdown file names those from itself. A DocxXML page names them from the library's
