@@ -419,6 +419,8 @@ pub enum Confirm {
     HistoryOff,
     /// A link to a file that would run a program (`local_files::runs_program`): 运行 / 在访达中显示 / 取消.
     RunFile(std::path::PathBuf),
+    /// A `[[name]]` clicked that no page has: 新建 it beside this page?
+    NewLinked(String),
     ChooseLink { vault: std::path::PathBuf, paths: Vec<std::path::PathBuf>, anchor: String, how: crate::shell::OpenIn },
     /// Another app's link (`external_link`), its scheme not allowed yet: 打开, with 始终允许.
     OpenApp { url: String, scheme: String, always: bool },
@@ -2142,7 +2144,7 @@ impl Workspace {
                 entry.title = core.doc.title.text.clone();
                 entry.body = core.doc.plain_text().into();
                 entry.reminders = core.doc.reminders();
-                entry.links = core.doc.doc_links();
+                entry.links = core.doc.page_links();
                 entry.tags = core.doc.tags();
                 entry.aliases = core.doc.aliases();
             }
@@ -2478,14 +2480,20 @@ impl Workspace {
             // A folder with a 正文 is mentioned as that document (#357).
             .filter(|(e, twin)| e.note.is_none() && !**twin)
             .map(|(e, _)| e)
-            .map(|e| crate::editor::links::DocRef { id: e.id.clone(), title: e.title.clone(), icon: e.icon.clone(), folder: e.meta.folder.is_some(), glyph: e.meta.named_by_file().then(|| crate::search::file_glyph(&e.meta)), modified: e.meta.modified, opened: e.meta.opened, aliases: e.aliases.clone(), path: crate::entries::path_line(&self.entries.folder_path(&e.id)), top: crate::shared_store::top_of_row(&e.id).is_some() || (e.meta.parent.is_none() && e.meta.folder.is_some()) })
+            .map(|e| crate::editor::links::DocRef { id: e.id.clone(), title: e.title.clone(), icon: e.icon.clone(), folder: e.meta.folder.is_some(), glyph: e.meta.named_by_file().then(|| crate::search::file_glyph(&e.meta)), modified: e.meta.modified, opened: e.meta.opened, aliases: e.aliases.clone(), path: crate::entries::path_line(&self.entries.folder_path(&e.id)), home: e.top.clone(), rel: e.meta.rel.clone(), top: crate::shared_store::top_of_row(&e.id).is_some() || (e.meta.parent.is_none() && e.meta.folder.is_some()) })
             .collect();
+        // `[[…]]` links to it are told among the pages listed, worked out only where there are any.
+        let wiki = self.entries.iter().find(|e| e.id == id).filter(|_| self.entries.iter().any(|e| e.links.iter().any(|l| l.target.starts_with("quiet-wiki:"))))
+            .map(|me| crate::markdown::WikiTo::new(me.wiki(), self.entries.iter().filter(|e| e.meta.folder.is_none()).map(|e| e.wiki())));
         let backlinks = self
             .entries
             .iter()
             .filter(|e| e.id != id)
             .filter_map(|e| {
-                let lines: Vec<_> = e.links.iter().filter(|l| l.target == id).cloned().collect();
+                let lines: Vec<_> = match &wiki {
+                    Some(to) => to.lines(&e.links, &e.wiki()),
+                    None => e.links.iter().filter(|l| l.target == id).cloned().collect(),
+                };
                 (!lines.is_empty()).then(|| crate::editor::links::Backlink { id: e.id.clone(), lines })
             })
             .collect();

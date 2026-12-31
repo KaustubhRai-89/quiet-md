@@ -800,6 +800,8 @@ pub struct Core {
     /// Where the caret last typed between a `$` / `$$` pair (#69): the pair
     /// becomes an equation once the caret leaves it (`equation_on_leave`).
     typed_in_equation: Option<Pos>,
+    /// The same between a `[[` `]]` typed first (`wiki_on_leave`).
+    typed_in_wiki: Option<Pos>,
     /// An open edit group (`begin_group`): its edits are one undo step.
     group: EditGroup,
     /// The blocks whose text alone changed since some generation (`text_edits_since`).
@@ -870,6 +872,26 @@ impl Typing {
 }
 
 /// Brackets and quotes `pair_typed` closes: the opening one, its closing one.
+/// The `[[…]]` around byte `at` of `t` (its closing brackets may end there) and what is in it, when
+/// that reads as a link to a page: not `![[…]]` (an embed), code, an object or a link already.
+/// `【【…】】` counts too, being what a Chinese input method types for the same keys.
+fn wiki_span(t: &RichText, at: usize) -> Option<(Range<usize>, String)> {
+    let text = &t.text;
+    ["[[]]", "【【】】"].into_iter().find_map(|pair| {
+        let (open, close) = pair.split_at(pair.len() / 2);
+        let start = text[..at].rfind(open)?;
+        let from = start + open.len();
+        let to = from + text[from..].find(close)?;
+        let end = to + close.len();
+        let inside = &text[from..to];
+        let (target, label) = inside.split_once('|').unwrap_or((inside, inside));
+        (end >= at && !text[..start].ends_with('!') && !target.trim().is_empty() && !label.is_empty()
+            && !inside.contains(['[', ']', '【', '】', '\n', '\u{fffc}'])
+            && t.slice(start..end).runs.iter().all(|r| !r.marks.code && r.marks.link.is_none() && r.marks.inline.is_none()))
+            .then(|| (start..end, inside.to_string()))
+    })
+}
+
 const PAIRS: [(char, char); 13] = [('(', ')'), ('[', ']'), ('{', '}'), ('"', '"'), ('\'', '\''), ('`', '`'), ('（', '）'), ('“', '”'), ('‘', '’'), ('「', '」'), ('『', '』'), ('《', '》'), ('【', '】')];
 
 /// Vim's undo unit (one command, or one Insert from the command that began it to Esc), however
@@ -910,6 +932,7 @@ impl Core {
             markdown: false,
             typing: Typing::default(),
             typed_in_equation: None,
+            typed_in_wiki: None,
             group: EditGroup(None),
             text_edits: TextEdits::default(),
             diff: DiffMemo::default(),
@@ -1171,6 +1194,7 @@ impl Core {
         self.break_coalescing();
         self.pending_marks = None;
         self.typed_in_equation = None;
+        self.typed_in_wiki = None;
         let start = if start.block == end.block {
             self.text_mut(start.block).unwrap().replace(start.offset..end.offset, &replacement);
             start
@@ -1523,6 +1547,7 @@ impl Core {
 
     pub fn undo(&mut self) -> bool {
         self.typed_in_equation = None;
+        self.typed_in_wiki = None;
         let Some(s) = self.undo.pop_back() else { return false };
         // An open group's step is gone (or redone): what it edits next records its own.
         if self.group.0.is_some() { self.group.0 = Some(false); }
@@ -1544,6 +1569,7 @@ impl Core {
 
     pub fn redo(&mut self) -> bool {
         self.typed_in_equation = None;
+        self.typed_in_wiki = None;
         let Some(s) = self.redo.pop() else { return false };
         if self.group.0.is_some() { self.group.0 = Some(false); }
         self.generation += 1;
@@ -5092,6 +5118,14 @@ impl Core {
             ("~", |m| m.underline = true, true),
             ("`", |m| m.code = true, false),
         ];
+        // `[[page]]` becomes a link to it.
+        let span = wiki_span(t, p.offset);
+        if let Some((r, raw)) = span.as_ref().filter(|(r, _)| r.end == p.offset) {
+            let (r, raw) = (r.clone(), raw.clone());
+            self.make_wiki(p.block, r, &raw);
+            return true;
+        }
+        let in_wiki = span.map(|_| p);
         // `$x$` and `$$x$$` become an inline equation.
         for delim in ["$$", "$"] {
             if !before.ends_with(delim) || t.slice(0..p.offset).runs.last().is_some_and(|r| r.marks.code) {
@@ -5157,7 +5191,60 @@ impl Core {
             return true;
         }
         if equation_around(t, p.offset).is_some() { self.typed_in_equation = Some(p); }
+        self.typed_in_wiki = in_wiki;
         false
+    }
+
+    /// The `[[…]]` (or `【【…】】`) at `r` of `block` as a link reading `raw`, as a Markdown file's is
+    /// read (`paste::md_inline`): its alias shown, else all of it. The caret goes after it, and what is
+    /// typed there is no part of it.
+    fn make_wiki(&mut self, block: BlockId, r: Range<usize>, raw: &str) {
+        let Some(mut marks) = self.text_of(block).map(|t| t.marks_at(r.end)) else { return };
+        self.checkpoint(EditKind::Other);
+        self.break_coalescing();
+        marks.link = None;
+        let after = marks.clone();
+        marks.link = Some(format!("quiet-wiki:{raw}"));
+        let mut link = RichText::default();
+        link.push(raw.split_once('|').map_or(raw, |(_, label)| label), marks);
+        let end = r.start + link.len();
+        self.text_mut(block).unwrap().replace(r, &link);
+        self.sel = Selection::caret(Pos::new(block, end));
+        self.pending_marks = Some(after);
+    }
+
+    /// A page picked for a `[[`: the selection (what was typed for it) gives way to a link reading `raw`.
+    pub fn insert_wiki(&mut self, raw: &str) -> bool {
+        let (a, b) = self.ordered();
+        if a.block != b.block || a.block == TITLE || self.is_code(a.block) || self.text_of(a.block).is_none() { return false }
+        self.make_wiki(a.block, a.offset..b.offset, raw);
+        true
+    }
+
+    /// `[[page]]` whose brackets were there before the name (自动配对 puts them in): the caret has left
+    /// it, so it becomes the link a typed closing `]]` makes: where that is.
+    pub fn wiki_on_leave(&mut self) -> Option<(BlockId, Range<usize>)> {
+        let Pos { block, offset } = self.typed_in_wiki.take()?;
+        if !self.markdown_enabled(block) { return None }
+        let t = self.text_of(block)?;
+        let at = offset.min(t.len());
+        if !t.text.is_char_boundary(at) { return None }
+        let (r, raw) = wiki_span(t, at)?;
+        let sel = self.sel;
+        if sel.is_collapsed() && self.block_sel.is_none() && self.cell_sel.is_none() && sel.head.block == block && r.start < sel.head.offset && sel.head.offset < r.end {
+            self.typed_in_wiki = Some(sel.head);
+            return None;
+        }
+        self.make_wiki(block, r.clone(), &raw);
+        let end = self.sel.head.offset;
+        // The selection stays on the characters it was on.
+        self.sel = sel;
+        for p in [&mut self.sel.anchor, &mut self.sel.head] {
+            if p.block == block && p.offset >= r.end { p.offset -= r.end - end; }
+            else if p.block == block && p.offset > r.start { p.offset = end; }
+        }
+        if self.sel != Selection::caret(Pos::new(block, end)) { self.pending_marks = None; }
+        Some((block, r.start..end))
     }
 
     /// `$x$` / `$$x$$` typed delimiters first (#69): the caret typed between
@@ -7168,6 +7255,50 @@ mod tests {
         assert!(c.equation_on_leave());
         assert_eq!(c.sel.head.offset, 1);
         assert_eq!(c.equation_source(Pos::new(b, 3)).as_deref(), Some("y"));
+    }
+
+    /// `[[page]]` typed becomes a link, as a Markdown file's is read, and is written back as it was.
+    #[test]
+    fn wiki_links_typed() {
+        for (text, shown, raw) in [("x [[Other]]", "x Other", "Other"), ("[[工作/周报#小结|上周]]", "上周", "工作/周报#小结|上周"), ("见【【周报】】", "见周报", "周报"), ("[[[a]]", "[a", "a")] {
+            for auto_pair in [false, true] {
+                let mut c = doc("<title>T</title><p></p>");
+                c.typing.auto_pair = auto_pair;
+                let b = id(&c, 1);
+                c.sel = Selection::caret(Pos::new(b, 0));
+                for ch in text.chars().map(String::from) {
+                    if !c.pair_before(&ch) { c.insert_text(&ch); c.pair_typed(&ch); }
+                    c.markdown_inline_shortcut();
+                }
+                let t = c.text_of(b).unwrap();
+                assert!(t.text.starts_with(shown), "{text}: {}", t.text);
+                assert_eq!(t.runs.iter().filter_map(|r| r.marks.link.as_deref()).collect::<Vec<_>>(), [format!("quiet-wiki:{raw}")], "{text}");
+                let at = c.sel.head.offset;
+                c.insert_text("后");
+                assert!(c.text_of(b).unwrap().slice(at..at + 3).runs[0].marks.link.is_none(), "{text}: what follows is no part of it");
+            }
+        }
+        for text in ["![[pic.png]]", "[[ ]]", "[[a|]]", "[x]]", "[[a]b]]"] {
+            let mut c = doc("<title>T</title><p></p>");
+            let b = id(&c, 1);
+            c.sel = Selection::caret(Pos::new(b, 0));
+            typed(&mut c, text);
+            assert_eq!(c.text_of(b).unwrap().text, text);
+        }
+        // The brackets first (自动配对): a link once the caret leaves, and the caret where it went.
+        for (to, at) in [(11, 7), (1, 1)] {
+            let mut c = doc("<title>T</title><p>ab [[]]</p>");
+            let b = id(&c, 1);
+            c.sel = Selection::caret(Pos::new(b, 5));
+            typed(&mut c, "Page");
+            assert_eq!(c.wiki_on_leave(), None, "still inside");
+            c.sel = Selection::caret(Pos::new(b, to));
+            assert_eq!(c.wiki_on_leave(), Some((b, 3..7)));
+            assert_eq!((c.text_of(b).unwrap().text.as_str(), c.sel.head.offset), ("ab Page", at));
+            assert_eq!(c.wiki_on_leave(), None, "once");
+            c.undo();
+            assert_eq!(c.text_of(b).unwrap().text, "ab [[Page]]");
+        }
     }
 
     /// What the typed closing `$` leaves alone stays text this way too: an

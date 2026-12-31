@@ -1109,6 +1109,8 @@ impl Editor {
         let reveal = intent == ScrollIntent::RevealCaret;
         // `$x$` typed delimiters first turns into an equation once the caret leaves it.
         self.core.equation_on_leave();
+        // (and `[[name]]` whose brackets came first, a link)
+        self.wiki_on_leave();
         self.keep_out_of_title();
         if reveal { self.core.reveal_caret(); }
         // A folded code block opens once the caret is inside it.
@@ -1129,7 +1131,7 @@ impl Editor {
             self.refresh_find(false, cx);
         }
         self.sync_slash();
-        self.sync_mention();
+        self.sync_mention(cx);
         self.autoscroll = reveal;
         if !reveal && matches!(self.reveal, Some((super::render::Reveal::Caret, _))) {
             self.reveal = None;
@@ -1644,7 +1646,7 @@ impl Editor {
             SlashKind::Embed => {
                 let h = self.core.sel.head;
                 if !self.core.kind_of(h.block).is_some_and(|k| k.has_text()) || self.core.is_code(h.block) || h.block == TITLE { return }
-                self.mention = Some(super::links::Mention { block: h.block, trigger: h.offset, start: h.offset, selected: 0, embed: true });
+                self.mention = Some(super::links::Mention { block: h.block, trigger: h.offset, start: h.offset, selected: 0, embed: true, wiki: None });
                 return self.changed(window, cx);
             }
             // an empty 数据库 in a file of its own, shown in the page
@@ -3615,7 +3617,7 @@ impl Editor {
         }
         self.touch_tap(was, ev.click_count, window, cx);
         // A click out of a `$x$` typed delimiters first makes it an equation.
-        if self.core.equation_on_leave() { self.changed_preserving_viewport(window, cx); }
+        if self.core.equation_on_leave() | self.wiki_on_leave() { self.changed_preserving_viewport(window, cx); }
         // A finger moving pans the page: a tap starts no text drag (the handles do that).
         self.dragging = ev.click_count == 1 && (!self.touch.on || self.touch.pinned);
         // Beside the text column a drag selects blocks instead (the caret above is a click's).
@@ -4207,7 +4209,7 @@ impl Editor {
         // 自动配对括号和引号: a closing one steps over the one already there, an opening one wraps a selection.
         if self.core.pair_before(&s) {
             self.vim.note_inserted_text(&s);
-            self.core.markdown_inline_shortcut();
+            if self.core.markdown_inline_shortcut() { self.wiki_to_mention(); }
             self.toolbar_hidden = true;
             self.goal_x = None;
             return self.changed(window, cx);
@@ -4223,12 +4225,14 @@ impl Editor {
         } else if s == "-" {
             self.core.markdown_divider();
         }
-        self.core.markdown_inline_shortcut();
+        if self.core.markdown_inline_shortcut() { self.wiki_to_mention(); }
         // " /": the keyboard bar's 插入 after a word (touch.rs `insert_slash`)
         if s == "/" || s == "、" || s == " /" {
             self.maybe_open_slash(s.trim_start().len());
         } else if let Some(c) = s.chars().last().filter(|c| matches!(c, '@' | '＠')) {
             self.maybe_open_mention(c.len_utf8());
+        } else if s.ends_with(['[', '【']) {
+            self.maybe_open_wiki(cx);
         }
         self.toolbar_hidden = true;
         self.goal_x = None;

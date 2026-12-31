@@ -349,6 +349,16 @@ fn step(c: &mut Core, rng: &mut Rng, vim: &mut super::vim::VimState, base: &mut 
             random_selection(c, rng);
             format!("equation_on_leave({d:?}) = {}", c.equation_on_leave())
         }
+        25 if rng.chance(50) => {
+            // `[[` `]]` with the name typed between them, then the caret leaves it; or a page picked.
+            if rng.chance(30) { return format!("insert_wiki = {}", c.insert_wiki("页面#标题|别名")); }
+            c.insert_text("[[]]");
+            let h = c.sel.head;
+            if c.sel.is_collapsed() && h.offset >= 2 && c.text_of(h.block).is_some_and(|t| t.text[..h.offset].ends_with("]]")) { c.sel = Selection::caret(Pos::new(h.block, h.offset - 2)); }
+            for ch in ["页", "a"] { c.insert_text(ch); c.markdown_inline_shortcut(); c.wiki_on_leave(); }
+            random_selection(c, rng);
+            format!("wiki_on_leave = {:?}", c.wiki_on_leave())
+        }
         27 if c.cell_sel.is_none() => vim_step(c, rng, vim),
         28 => {
             // 全部替换 (`editor::find::replace_all`): a letter or a short pattern, in either mode.
