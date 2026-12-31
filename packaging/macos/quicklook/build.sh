@@ -7,6 +7,7 @@ here=${0:A:h}
 info="$app/Contents/Info.plist"
 id=$(plutil -extract CFBundleIdentifier raw "$info") version=$(plutil -extract CFBundleShortVersionString raw "$info")
 name=$(plutil -extract CFBundleDisplayName raw "$info")
+types=$(awk '!/^#/ && NF { printf "<string>%s</string>", $1 }' "$here/types.txt")
 ex="$app/Contents/PlugIns/QuietQuickLook.appex"
 rm -rf "$ex"; mkdir -p "$ex/Contents/MacOS"
 xcrun clang -arch "$arch" -mmacosx-version-min=13.0 -Os -fobjc-arc -fapplication-extension -Wl,-dead_strip -Wl,-e,_NSExtensionMain \
@@ -32,7 +33,7 @@ cat > "$ex/Contents/Info.plist" <<PLIST
   <key>NSExtensionAttributes</key><dict>
     <key>QLIsDataBasedPreview</key><true/>
     <key>QLSupportsSearchableItems</key><false/>
-    <key>QLSupportedContentTypes</key><array><string>net.daringfireball.markdown</string></array>
+    <key>QLSupportedContentTypes</key><array>$types</array>
   </dict>
 </dict>
 </dict></plist>

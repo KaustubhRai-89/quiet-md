@@ -6801,6 +6801,7 @@ dependencies = [
 name = "quiet_quicklook"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "fdl_core",
 ]
 

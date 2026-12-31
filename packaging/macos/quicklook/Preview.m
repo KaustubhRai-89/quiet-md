@@ -1,4 +1,4 @@
-// The Finder's space bar on a Markdown file: the page crates/quicklook makes, given to Quick Look as data.
+// The Finder's space bar on a note, a board or code: the page crates/quicklook makes, given to Quick Look as data.
 #import <Foundation/Foundation.h>
 #import <QuickLookUI/QuickLookUI.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
@@ -12,7 +12,8 @@ extern void quiet_preview_free(uint8_t *p, size_t len);
 @implementation QuietPreview
 - (void)providePreviewForFileRequest:(QLFilePreviewRequest *)request completionHandler:(void (^)(QLPreviewReply *, NSError *))done {
     NSURL *url = request.fileURL;
-    QLPreviewReply *reply = [[QLPreviewReply alloc] initWithDataOfContentType:UTTypeHTML contentSize:CGSizeMake(820, 900)
+    BOOL board = [url.pathExtension caseInsensitiveCompare:@"excalidraw"] == NSOrderedSame;
+    QLPreviewReply *reply = [[QLPreviewReply alloc] initWithDataOfContentType:UTTypeHTML contentSize:board ? CGSizeMake(1100, 760) : CGSizeMake(820, 900)
         dataCreationBlock:^NSData *(QLPreviewReply *r, NSError **error) {
             size_t len = 0;
             uint8_t *p = quiet_preview(url.fileSystemRepresentation, &len);
