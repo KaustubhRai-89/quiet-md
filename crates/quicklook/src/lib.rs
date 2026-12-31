@@ -167,6 +167,8 @@ pub unsafe extern "C" fn quiet_preview_free(p: *mut u8, len: usize) {
 
 #[cfg(test)]
 mod tests {
+    /// Not on Windows, whose paths the extension (macOS only) never meets.
+    #[cfg(not(windows))]
     #[test]
     fn a_page_has_the_text_and_the_pictures_beside_the_file() {
         let d = std::env::temp_dir().join(format!("quiet-ql-{}", std::process::id()));
